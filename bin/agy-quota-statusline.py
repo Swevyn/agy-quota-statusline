@@ -4,11 +4,13 @@
 读取 agy 传入 stdin 的会话状态 JSON，在同一行实时展示：
 - 5 小时滚动窗口剩余额度（进度条、百分比与重置倒计时）
 - 周剩余额度（进度条、百分比与重置倒计时）
+- 当前输出 token 速度（t/s，活跃生成时高亮实时速率，空闲保留最近一轮速率）
 - 当前 Agent 状态、模式、模型名与上下文窗口占用率
 
 环境变量配置（均为可选）：
-- AGY_STATUSLINE_LANG=zh|en  切换标签语言（默认 zh，支持 en 显示 5h / wk）
-- AGY_STATUSLINE_DUMP=1      将脱敏后的 quota/model 字段写入 /tmp/agy-quota-debug.json
+- AGY_STATUSLINE_LANG=zh|en    切换标签语言（默认 zh，支持 en 显示 5h / wk）
+- AGY_STATUSLINE_DUMP=1        将脱敏后的 quota/model 字段写入 /tmp/agy-quota-debug.json
+- AGY_STATUSLINE_STATE_DIR=... 自定义 token 速率采样缓存目录（默认系统临时目录）
 """
 
 from __future__ import annotations
@@ -18,10 +20,12 @@ import json
 import os
 import re
 import sys
+import tempfile
+import time
 import unicodedata
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -287,6 +291,211 @@ def format_model(model_obj: dict[str, Any] | None, compact: bool = False) -> str
     return f"{FG_CYAN}{name}{RESET}"
 
 
+ACTIVE_STATES = frozenset({"working", "thinking", "tool_use", "reviewing"})
+MAX_STATE_ENTRIES = 20
+LIVE_SPEED_WINDOW_SECONDS = 15.0
+IDLE_SPEED_TTL_SECONDS = 900.0
+MIN_SAMPLE_DT = 0.1
+STREAM_CONTINUITY_SECONDS = 10.0
+
+
+def extract_output_tokens(ctx_obj: dict[str, Any] | None) -> int | None:
+    """提取累计输出 token 数（优先 total_output_tokens，缺失回退 current_usage.output_tokens）。"""
+    if not isinstance(ctx_obj, dict):
+        return None
+    total_out = ctx_obj.get("total_output_tokens")
+    if isinstance(total_out, (int, float)) and total_out >= 0:
+        return int(total_out)
+    cur_usage = ctx_obj.get("current_usage")
+    if isinstance(cur_usage, dict):
+        out = cur_usage.get("output_tokens")
+        if isinstance(out, (int, float)) and out >= 0:
+            return int(out)
+    return None
+
+
+def state_file_path() -> str:
+    state_dir = os.environ.get("AGY_STATUSLINE_STATE_DIR", "").strip() or tempfile.gettempdir()
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return os.path.join(state_dir, f"agy-quota-statusline-state-{uid}.json")
+
+
+def load_speed_state(path: str) -> dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_speed_state(path: str, state: dict[str, Any]) -> None:
+    # 仅保留最近活跃的会话槽位，防止状态文件无限增长
+    if len(state) > MAX_STATE_ENTRIES:
+        ordered = sorted(
+            state.items(),
+            key=lambda kv: kv[1].get("updated_at", 0) if isinstance(kv[1], dict) else 0,
+            reverse=True,
+        )
+        state = dict(ordered[:MAX_STATE_ENTRIES])
+
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".agy-speed-", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(state, f, separators=(",", ":"))
+            os.replace(tmp_path, path)
+        except OSError:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+    except OSError:
+        pass
+
+
+def compute_output_speed(
+    payload: dict[str, Any],
+    now_ts: float | None = None,
+) -> tuple[float | None, bool]:
+    """根据跨次采样的输出 token 增量计算实时输出速度 (tok/s) 与是否处于活跃输出中。"""
+    ctx_obj = payload.get("context_window") if isinstance(payload.get("context_window"), dict) else None
+    cur_tokens = extract_output_tokens(ctx_obj)
+    if cur_tokens is None:
+        return None, False
+
+    ts = time.time() if now_ts is None else float(now_ts)
+    conv_id = str(payload.get("conversation_id") or payload.get("session_id") or "default").strip() or "default"
+    agent_state = str(payload.get("agent_state") or "idle").strip().lower()
+    is_active = agent_state in ACTIVE_STATES
+
+    path = state_file_path()
+    state = load_speed_state(path)
+    slot = state.get(conv_id) if isinstance(state.get(conv_id), dict) else None
+
+    if slot is None:
+        state[conv_id] = {
+            "last_tokens": cur_tokens,
+            "last_ts": ts,
+            "last_rate": None,
+            "rate_ts": None,
+            "turn_start_tokens": cur_tokens,
+            "turn_start_ts": ts if is_active else None,
+            "was_active": is_active,
+            "updated_at": ts,
+        }
+        save_speed_state(path, state)
+        return None, False
+
+    last_tokens = slot.get("last_tokens")
+    last_ts = slot.get("last_ts")
+    last_rate = slot.get("last_rate")
+    rate_ts = slot.get("rate_ts")
+    turn_start_tokens = slot.get("turn_start_tokens")
+    turn_start_ts = slot.get("turn_start_ts")
+    was_active = bool(slot.get("was_active", False))
+
+    if not isinstance(last_tokens, (int, float)) or not isinstance(last_ts, (int, float)):
+        last_tokens = cur_tokens
+        last_ts = ts
+
+    # 会话回滚（/rewind）或清零时重置计数基线，避免负速度
+    if cur_tokens < last_tokens:
+        state[conv_id] = {
+            "last_tokens": cur_tokens,
+            "last_ts": ts,
+            "last_rate": None,
+            "rate_ts": None,
+            "turn_start_tokens": cur_tokens,
+            "turn_start_ts": ts if is_active else None,
+            "was_active": is_active,
+            "updated_at": ts,
+        }
+        save_speed_state(path, state)
+        return None, False
+
+    # 从空闲进入活跃态：标记新一轮生成起点，兼容整轮批量上报场景
+    if not was_active and is_active:
+        turn_start_tokens = int(last_tokens)
+        turn_start_ts = ts
+
+    delta = cur_tokens - int(last_tokens)
+    if delta > 0:
+        dt_step = ts - float(last_ts)
+        computed: float | None = None
+
+        if (
+            isinstance(last_rate, (int, float))
+            and isinstance(rate_ts, (int, float))
+            and 0 <= (ts - float(rate_ts)) <= STREAM_CONTINUITY_SECONDS
+            and dt_step >= MIN_SAMPLE_DT
+        ):
+            # 连续流式采样：采用 EMA 平滑瞬时抖动
+            inst = delta / dt_step
+            computed = 0.55 * inst + 0.45 * float(last_rate)
+        elif (
+            isinstance(turn_start_ts, (int, float))
+            and isinstance(turn_start_tokens, (int, float))
+            and (ts - float(turn_start_ts)) >= MIN_SAMPLE_DT
+            and cur_tokens > int(turn_start_tokens)
+        ):
+            # 首次/批量上报：按本轮起点计算平均输出速度
+            computed = (cur_tokens - int(turn_start_tokens)) / (ts - float(turn_start_ts))
+        elif MIN_SAMPLE_DT <= dt_step <= 60.0:
+            computed = delta / dt_step
+
+        if computed is not None and computed > 0:
+            last_rate = round(computed, 2)
+            rate_ts = ts
+
+        last_tokens = cur_tokens
+        last_ts = ts
+
+    if not is_active:
+        turn_start_ts = None
+        turn_start_tokens = cur_tokens
+
+    state[conv_id] = {
+        "last_tokens": int(last_tokens),
+        "last_ts": float(last_ts),
+        "last_rate": last_rate if isinstance(last_rate, (int, float)) else None,
+        "rate_ts": float(rate_ts) if isinstance(rate_ts, (int, float)) else None,
+        "turn_start_tokens": int(turn_start_tokens) if isinstance(turn_start_tokens, (int, float)) else cur_tokens,
+        "turn_start_ts": float(turn_start_ts) if isinstance(turn_start_ts, (int, float)) else None,
+        "was_active": is_active,
+        "updated_at": ts,
+    }
+    save_speed_state(path, state)
+
+    if not isinstance(last_rate, (int, float)) or last_rate <= 0:
+        return None, False
+
+    age = (ts - float(rate_ts)) if isinstance(rate_ts, (int, float)) else IDLE_SPEED_TTL_SECONDS + 1
+    if not is_active and age > IDLE_SPEED_TTL_SECONDS:
+        return None, False
+
+    is_live = is_active and age <= LIVE_SPEED_WINDOW_SECONDS
+    return float(last_rate), is_live
+
+
+def format_speed(rate: float | None, is_live: bool) -> str:
+    """将输出 token 速度格式化为紧凑段落（活跃生成高亮，空闲柔和保留上一轮速度）。"""
+    if rate is None or rate <= 0:
+        return ""
+    if rate >= 1000.0:
+        num = f"{rate / 1000.0:.1f}k"
+    elif rate >= 10.0:
+        num = f"{rate:.0f}"
+    else:
+        num = f"{rate:.1f}"
+
+    if is_live:
+        return f"{FG_BRIGHT_CYAN}{BOLD}⚡{num} t/s{RESET}"
+    return f"{FG_GRAY}{num} t/s{RESET}"
+
+
 def format_context(ctx_obj: dict[str, Any] | None) -> str:
     if not isinstance(ctx_obj, dict):
         return ""
@@ -343,11 +552,13 @@ def build_single_line(
     mode_str: str,
     model_obj: dict[str, Any] | None,
     ctx_obj: dict[str, Any] | None,
+    speed_str: str,
     bar_w: int,
     show_reset: bool,
     include_model: bool,
     compact_model: bool,
     include_meta: bool,
+    include_speed: bool,
     en: bool,
 ) -> str:
     sep = f" {FG_GRAY}·{RESET} "
@@ -371,11 +582,14 @@ def build_single_line(
         )
 
     if not include_meta:
+        if include_speed and speed_str:
+            return f"{state_icon} {quota_str}{pipe}{speed_str}"
         return f"{state_icon} {quota_str}"
 
     model_str = format_model(model_obj, compact=compact_model) if include_model else ""
     ctx_str = format_context(ctx_obj)
-    meta_parts = [p for p in (mode_str, model_str, ctx_str) if p]
+    spd = speed_str if include_speed else ""
+    meta_parts = [p for p in (spd, mode_str, model_str, ctx_str) if p]
     meta_str = sep.join(meta_parts)
 
     if meta_str:
@@ -383,7 +597,12 @@ def build_single_line(
     return f"{state_icon} {quota_str}"
 
 
-def render_statusline(payload: dict[str, Any], now_utc: datetime | None = None) -> str:
+def render_statusline(
+    payload: dict[str, Any],
+    now_utc: datetime | None = None,
+    now_ts: float | None = None,
+    speed_override: tuple[float | None, bool] | None = None,
+) -> str:
     now = now_utc or datetime.now(timezone.utc)
     en = is_english_mode()
     maybe_dump_debug(payload)
@@ -399,21 +618,29 @@ def render_statusline(payload: dict[str, Any], now_utc: datetime | None = None) 
     ctx_obj = payload.get("context_window") if isinstance(payload.get("context_window"), dict) else None
     quota_obj = payload.get("quota")
 
+    if speed_override is not None:
+        rate, is_live = speed_override
+    else:
+        rate, is_live = compute_output_speed(payload, now_ts=now_ts)
+    speed_str = format_speed(rate, is_live)
+
     five_h, weekly, others = select_quota_buckets(quota_obj, model_obj, now)
     has_any_quota = five_h is not None or weekly is not None or bool(others)
 
-    # 严格单行：按终端实时宽度从完整到精简依次降级，确保绝不折行溢出
+    # 严格单行：按终端实时宽度从完整到精简依次降级，优先保留 5h / 周额度与实时速度
+    # (bar_w, show_reset, include_model, compact_model, include_meta, include_speed)
     tiers = (
-        (8, True, True, False, True),
-        (6, True, True, True, True),
-        (0, True, True, True, True),
-        (0, True, False, True, True),
-        (0, True, False, True, False),
-        (0, False, False, True, False),
+        (8, True, True, False, True, True),
+        (6, True, True, True, True, True),
+        (0, True, True, True, True, True),
+        (0, True, False, True, True, True),
+        (0, True, False, True, False, True),
+        (0, True, False, True, False, False),
+        (0, False, False, True, False, False),
     )
 
     last_line = ""
-    for bar_w, show_reset, include_model, compact_model, include_meta in tiers:
+    for bar_w, show_reset, include_model, compact_model, include_meta, include_speed in tiers:
         line = build_single_line(
             state_icon=state_icon,
             five_h=five_h,
@@ -423,11 +650,13 @@ def render_statusline(payload: dict[str, Any], now_utc: datetime | None = None) 
             mode_str=mode_str,
             model_obj=model_obj,
             ctx_obj=ctx_obj,
+            speed_str=speed_str,
             bar_w=bar_w,
             show_reset=show_reset,
             include_model=include_model,
             compact_model=compact_model,
             include_meta=include_meta,
+            include_speed=include_speed,
             en=en,
         )
         last_line = line
@@ -439,11 +668,11 @@ def render_statusline(payload: dict[str, Any], now_utc: datetime | None = None) 
 
 def demo_payload() -> dict[str, Any]:
     return {
-        "agent_state": "idle",
+        "agent_state": "working",
         "cycle_mode": "auto",
         "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
-        "context_window": {"used_percentage": 18.4},
-        "terminal_width": 120,
+        "context_window": {"used_percentage": 18.4, "total_output_tokens": 1240},
+        "terminal_width": 130,
         "quota": {
             "gemini-5h": {"remaining_fraction": 0.78, "reset_in_seconds": 9900},
             "gemini-weekly": {"remaining_fraction": 0.92, "reset_in_seconds": 518400},
@@ -457,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"agy-quota-statusline {__version__}")
         return 0
     if "--demo" in args:
-        print(render_statusline(demo_payload()))
+        print(render_statusline(demo_payload(), speed_override=(84.6, True)))
         return 0
 
     try:

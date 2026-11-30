@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,11 @@ SCRIPT = ROOT / "bin" / "agy-quota-statusline.py"
 INSTALLER = ROOT / "install.sh"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
+_SPEC = importlib.util.spec_from_file_location("agy_quota_statusline", SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+SL = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(SL)
+
 
 def strip_ansi(text: str) -> str:
     return ANSI_RE.sub("", text)
@@ -27,22 +33,24 @@ def visible_width(text: str) -> int:
 
 class StatuslineRenderTests(unittest.TestCase):
     def run_script(self, payload: str, args: list[str] | None = None, env_extra: dict[str, str] | None = None):
-        env = os.environ.copy()
-        env.pop("AGY_STATUSLINE_LANG", None)
-        env.pop("AGY_STATUSLINE_DUMP", None)
-        if env_extra:
-            env.update(env_extra)
-        proc = subprocess.run(
-            ["python3", str(SCRIPT), *(args or [])],
-            input=payload,
-            text=True,
-            capture_output=True,
-            env=env,
-            timeout=5,
-        )
-        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r}")
-        self.assertEqual(proc.stderr, "")
-        return proc.stdout.rstrip("\n")
+        with tempfile.TemporaryDirectory() as td:
+            env = os.environ.copy()
+            env.pop("AGY_STATUSLINE_LANG", None)
+            env.pop("AGY_STATUSLINE_DUMP", None)
+            env["AGY_STATUSLINE_STATE_DIR"] = td
+            if env_extra:
+                env.update(env_extra)
+            proc = subprocess.run(
+                ["python3", str(SCRIPT), *(args or [])],
+                input=payload,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r}")
+            self.assertEqual(proc.stderr, "")
+            return proc.stdout.rstrip("\n")
 
     def test_wide_dual_quota_zh_and_en(self):
         data = json.dumps({
@@ -154,6 +162,98 @@ class StatuslineRenderTests(unittest.TestCase):
         self.assertNotIn("\n", demo)
         self.assertIn("5h", demo)
         self.assertIn("周", demo)
+        self.assertIn("t/s", demo)
+
+
+class OutputSpeedTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._old_dir = os.environ.get("AGY_STATUSLINE_STATE_DIR")
+        os.environ["AGY_STATUSLINE_STATE_DIR"] = self._td.name
+
+    def tearDown(self):
+        if self._old_dir is None:
+            os.environ.pop("AGY_STATUSLINE_STATE_DIR", None)
+        else:
+            os.environ["AGY_STATUSLINE_STATE_DIR"] = self._old_dir
+        self._td.cleanup()
+
+    def _payload(self, conv_id: str, state: str, total_out: int, width: int = 135):
+        return {
+            "conversation_id": conv_id,
+            "agent_state": state,
+            "cycle_mode": "auto",
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {"used_percentage": 22.0, "total_output_tokens": total_out},
+            "terminal_width": width,
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.80, "reset_in_seconds": 7200},
+                "gemini-weekly": {"remaining_fraction": 0.90, "reset_in_seconds": 345600},
+            },
+        }
+
+    def test_streaming_ema_and_idle_retention(self):
+        # 首次采样：建立基线，不显示虚构速度
+        r0, live0 = SL.compute_output_speed(self._payload("c1", "working", 100), now_ts=1000.0)
+        self.assertIsNone(r0)
+        self.assertFalse(live0)
+
+        # 2 秒后新增 160 tokens -> 80 t/s，活跃高亮
+        r1, live1 = SL.compute_output_speed(self._payload("c1", "working", 260), now_ts=1002.0)
+        self.assertAlmostEqual(r1, 80.0, places=1)
+        self.assertTrue(live1)
+
+        # 再过 1 秒新增 120 tokens (瞬时 120 t/s) -> EMA: 0.55*120 + 0.45*80 = 102.0 t/s
+        r2, live2 = SL.compute_output_speed(self._payload("c1", "working", 380), now_ts=1003.0)
+        self.assertAlmostEqual(r2, 102.0, places=1)
+        self.assertTrue(live2)
+
+        # 输出结束进入 idle -> 保留最近速度但取消实时高亮
+        r3, live3 = SL.compute_output_speed(self._payload("c1", "idle", 380), now_ts=1005.0)
+        self.assertAlmostEqual(r3, 102.0, places=1)
+        self.assertFalse(live3)
+
+        # 空闲超过 15 分钟 -> 自动隐藏陈旧速度
+        r4, live4 = SL.compute_output_speed(self._payload("c1", "idle", 380), now_ts=2000.0)
+        self.assertIsNone(r4)
+        self.assertFalse(live4)
+
+    def test_batch_turn_completion_speed_and_rewind_reset(self):
+        # idle 建立基线 500
+        SL.compute_output_speed(self._payload("c2", "idle", 500), now_ts=100.0)
+        # 进入 working，流式期间未更新 token
+        SL.compute_output_speed(self._payload("c2", "working", 500), now_ts=110.0)
+        # 4 秒后回答结束一次性上报新增 300 tokens -> 75 t/s
+        r, live = SL.compute_output_speed(self._payload("c2", "idle", 800), now_ts=114.0)
+        self.assertAlmostEqual(r, 75.0, places=1)
+        self.assertFalse(live)
+
+        # /rewind 回滚导致 token 减少 -> 归零不出现负值
+        r_rw, live_rw = SL.compute_output_speed(self._payload("c2", "idle", 400), now_ts=120.0)
+        self.assertIsNone(r_rw)
+        self.assertFalse(live_rw)
+
+    def test_session_isolation_and_corrupted_state_recovery(self):
+        # 写入损坏缓存文件，验证静默恢复不崩溃
+        Path(SL.state_file_path()).write_text("{corrupt", encoding="utf-8")
+        SL.compute_output_speed(self._payload("conv-a", "working", 100), now_ts=10.0)
+        ra, _ = SL.compute_output_speed(self._payload("conv-a", "working", 200), now_ts=12.0)
+        self.assertAlmostEqual(ra, 50.0, places=1)
+
+        # 切到 conv-b 不受 conv-a 影响
+        rb, _ = SL.compute_output_speed(self._payload("conv-b", "working", 50), now_ts=13.0)
+        self.assertIsNone(rb)
+
+    def test_single_line_width_with_live_speed(self):
+        for width in (140, 115, 95, 72, 55, 36):
+            out = SL.render_statusline(
+                self._payload("conv-w", "working", 500, width=width),
+                speed_override=(86.4, True),
+            )
+            self.assertNotIn("\n", out)
+            self.assertLessEqual(visible_width(out), width)
+            if width >= 55:
+                self.assertIn("86 t/s", strip_ansi(out))
 
 
 class InstallerEndToEndTests(unittest.TestCase):
