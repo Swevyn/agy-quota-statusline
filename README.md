@@ -1,0 +1,96 @@
+# agy-quota-statusline
+
+零依赖的 **Antigravity CLI（`agy`）单行实时配额状态栏插件** -- 在命令行底部同一行实时显示 **5h 滚动窗口剩余额度**、**周剩余额度**、重置倒计时、当前模型与上下文占用率，支持一键安装与每次启动自动带入。
+
+```text
+● 5h ██████·· 78% (2h45m) · 周 ███████░ 92% (6d) │ auto · Gemini 4 Neon (High) · ctx 18%
+```
+
+## 核心功能
+
+- **严格单行自适应**：按 `terminal_width` 与东亚字符显示宽度动态精简，从 140 列宽屏到 36 列窄屏始终保持同一行展示，绝不折行溢出。
+- **双窗口实时配额**：同时展示 5h 窗口与周剩余额度、精细 Unicode 进度条、重置倒计时，按剩余比例自动切换绿（>50%）／黄（20%--50%）／红（≤20%）提示色。
+- **多模型家族自动跟随**：根据当前活跃模型（Gemini／Claude／GPT 等）自动筛选对应配额桶，并按桶名关键字与 `reset_in_seconds` 双重推断周期。
+- **原生主题融合**：仅使用标准 ANSI 16 色，自动跟随你的 iTerm2 / Ghostty / Terminal 配色方案（如 Catppuccin Mocha、Tokyo Night 等）。
+- **零外部依赖与高容错**：纯 Python 3 标准库实现，单次执行约 40 ms，异常或空 JSON 输入下零崩溃兜底，不会触发 `agy` 30 次失败自动禁用。
+
+## 快速开始
+
+运行前提：macOS 或 Linux、已安装 `python3`（3.10+）与 Antigravity CLI（`agy`）。
+
+### 方式一：远程一键安装（推荐，每次启动自动带入）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Haoshiwei/agy-quota-statusline/main/install.sh | bash
+```
+
+安装脚本会自动完成以下步骤：
+1. 安装可执行脚本到 `~/.local/bin/agy-quota-statusline`。
+2. 自动备份现有 `~/.gemini/antigravity-cli/settings.json`（生成 `.bak.<timestamp>`）。
+3. 原子合并写入 `statusLine` 配置（保留你原有的主题、权限与信任目录设置），此后每次打开 `agy` 均自动带入生效。
+
+> 若当前已经打开了一个 `agy` 会话，在输入框直接执行 `/statusline ~/.local/bin/agy-quota-statusline` 即可立刻热生效；若首次挂载后额度显示 `--`，执行一次 `/usage` 触发官方刷新即可。
+
+### 方式二：本地克隆安装
+
+```bash
+git clone https://github.com/Haoshiwei/agy-quota-statusline.git
+cd agy-quota-statusline
+./install.sh
+```
+
+保留官方默认状态栏在上方、将本插件叠放在下方：
+
+```bash
+./install.sh --stack
+```
+
+本地开发调试（使用软链，改动仓库即生效）：
+
+```bash
+./install.sh --link
+```
+
+## 使用说明
+
+离线预览效果与查看版本：
+
+```bash
+~/.local/bin/agy-quota-statusline --demo
+~/.local/bin/agy-quota-statusline --version
+```
+
+一键无痕卸载（自动删除脚本并清理 `settings.json` 中由本插件写入的 `statusLine`，不会误删其他自定义状态栏）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Haoshiwei/agy-quota-statusline/main/install.sh | bash -s -- --uninstall
+```
+
+或在本地仓库执行：
+
+```bash
+./install.sh --uninstall
+```
+
+## 配置说明
+
+- `AGY_STATUSLINE_LANG`：可选，设为 `en` 切换英文短标签（`5h` / `wk`），默认 `zh`（`5h` / `周`）。
+- `AGY_STATUSLINE_DUMP`：可选，设为 `1`（或在脚本目录创建 `.agy-quota-debug` 空文件）可将脱敏后的 `quota` 与 `model` 结构写入 `/tmp/agy-quota-debug.json`，用于排查新模型配额桶命名；不包含邮箱与本地路径。
+- `AGY_STATUSLINE_INSTALL_DIR`：可选，覆盖安装目录（默认 `~/.local/bin`）。
+- `AGY_SETTINGS_PATH`：可选，覆盖 `settings.json` 路径（默认 `~/.gemini/antigravity-cli/settings.json`）。
+
+## 运行测试
+
+```bash
+python3 -m unittest discover -s tests -v
+bash -n install.sh
+```
+
+## 相关文档
+
+- [项目进度与验证](ROADMAP.md)
+- [文档索引](docs/README.md)
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
