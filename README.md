@@ -21,7 +21,7 @@
 ### 方式一：远程一键安装（推荐，每次启动自动带入）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Haoshiwei/agy-quota-statusline/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/haoshiwei/agy-quota-statusline/main/install.sh | bash
 ```
 
 安装脚本会自动完成以下步骤：
@@ -34,7 +34,7 @@ curl -fsSL https://raw.githubusercontent.com/Haoshiwei/agy-quota-statusline/main
 ### 方式二：本地克隆安装
 
 ```bash
-git clone https://github.com/Haoshiwei/agy-quota-statusline.git
+git clone https://github.com/haoshiwei/agy-quota-statusline.git
 cd agy-quota-statusline
 ./install.sh
 ```
@@ -63,7 +63,7 @@ cd agy-quota-statusline
 一键无痕卸载（自动删除脚本并清理 `settings.json` 中由本插件写入的 `statusLine`，不会误删其他自定义状态栏）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Haoshiwei/agy-quota-statusline/main/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/haoshiwei/agy-quota-statusline/main/install.sh | bash -s -- --uninstall
 ```
 
 或在本地仓库执行：
