@@ -139,6 +139,21 @@ class StatuslineRenderTests(unittest.TestCase):
         self.assertIn("70%", plain)
         self.assertNotIn("1.0%", plain)
 
+    def test_only_foreign_family_buckets_never_leak(self):
+        # 仅返回外家族桶时绝不跨家族错显，避免 Gemini 会话闪现 3p 额度
+        data = json.dumps({
+            "model": {"id": "Gemini 4 Neon (High)", "display_name": "Gemini 4 Neon (High)"},
+            "terminal_width": 200,
+            "quota": {
+                "3p-5h": {"remaining_fraction": 0.78, "reset_in_seconds": 10300},
+                "3p-weekly": {"remaining_fraction": 0.69, "reset_in_seconds": 560000},
+            },
+        })
+        plain = strip_ansi(self.run_script(data))
+        self.assertIn("5h --", plain)
+        self.assertNotIn("78%", plain)
+        self.assertNotIn("69%", plain)
+
     def test_unknown_bucket_inferred_by_reset_seconds_and_iso_time(self):
         data = json.dumps({
             "agent_state": "tool_use",
@@ -190,6 +205,26 @@ class StatuslineRenderTests(unittest.TestCase):
             self.assertNotIn("\n", plain)
             self.assertIn("5h --", plain)
             self.assertIn("周 --", plain)
+
+    def test_sleek_bar_rendering_and_dual_tone_track(self):
+        # 正常值、半格精度与极值边界
+        self.assertEqual(SL.render_bar(0.0, 8), "────────")
+        self.assertEqual(SL.render_bar(0.9, 8), "╸───────")
+        self.assertEqual(SL.render_bar(15.0, 8), "━───────")
+        self.assertEqual(SL.render_bar(44.0, 8), "━━━╸────")
+        self.assertEqual(SL.render_bar(88.0, 8), "━━━━━━━─")
+        self.assertEqual(SL.render_bar(96.0, 8), "━━━━━━━╸")
+        self.assertEqual(SL.render_bar(100.0, 8), "━━━━━━━━")
+        self.assertEqual(SL.render_bar(-5.0, 8), "────────")
+        self.assertEqual(SL.render_bar(120.0, 8), "━━━━━━━━")
+        self.assertEqual(SL.render_bar(50.0, 0), "")
+
+        # 双色渲染：前景为状态色、未填充底轨为暗灰，且不再输出粗块或网纹字符
+        colored = SL.format_bar(88.0, 8, SL.FG_BRIGHT_GREEN)
+        self.assertIn(f"{SL.FG_BRIGHT_GREEN}━━━━━━━{SL.RESET}", colored)
+        self.assertIn(f"{SL.DIM}{SL.FG_GRAY}─{SL.RESET}", colored)
+        for legacy in ("█", "▓", "▒", "░"):
+            self.assertNotIn(legacy, strip_ansi(colored))
 
     def test_cli_flags_demo_and_version(self):
         ver = self.run_script("", args=["--version"])
@@ -290,6 +325,92 @@ class OutputSpeedTests(unittest.TestCase):
             self.assertLessEqual(visible_width(out), width)
             if width >= 55:
                 self.assertIn("86 t/s", strip_ansi(out))
+
+
+class QuotaStabilityTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._old_dir = os.environ.get("AGY_STATUSLINE_STATE_DIR")
+        os.environ["AGY_STATUSLINE_STATE_DIR"] = self._td.name
+
+    def tearDown(self):
+        if self._old_dir is None:
+            os.environ.pop("AGY_STATUSLINE_STATE_DIR", None)
+        else:
+            os.environ["AGY_STATUSLINE_STATE_DIR"] = self._old_dir
+        self._td.cleanup()
+
+    def test_missing_model_and_partial_quota_hold_without_jump(self):
+        full_quota = {
+            "gemini-5h": {"remaining_fraction": 0.86, "reset_time": "2026-12-01T11:10:34Z", "reset_in_seconds": 10000},
+            "gemini-weekly": {"remaining_fraction": 0.96, "reset_time": "2026-12-08T06:10:34Z", "reset_in_seconds": 590000},
+            "3p-5h": {"remaining_fraction": 0.78, "reset_time": "2026-12-01T11:07:59Z", "reset_in_seconds": 9800},
+            "3p-weekly": {"remaining_fraction": 0.69, "reset_time": "2026-12-07T19:52:10Z", "reset_in_seconds": 560000},
+        }
+        # 1. 建立 Gemini 基线
+        out1 = strip_ansi(SL.render_statusline({
+            "conversation_id": "stab-1", "terminal_width": 160,
+            "model": {"id": "Gemini 4 Neon (High)", "display_name": "Gemini 4 Neon (High)"},
+            "quota": full_quota,
+        }, now_ts=1000.0, speed_override=(None, False)))
+        self.assertIn("86%", out1)
+        self.assertIn("96%", out1)
+
+        # 2. 瞬时 model 缺失/auto：沿用已记住的 gemini 家族，不跳到更低的 3p 额度
+        out2 = strip_ansi(SL.render_statusline({
+            "conversation_id": "stab-1", "terminal_width": 160,
+            "model": {"id": "auto", "display_name": "Auto"},
+            "quota": full_quota,
+        }, now_ts=1001.0, speed_override=(None, False)))
+        self.assertIn("86%", out2)
+        self.assertIn("96%", out2)
+        self.assertNotIn("78%", out2)
+
+        # 3. 瞬时仅收到 3p 桶：短时宽限期内保持 gemini 快照，不闪烁 78% 也不闪 --
+        out3 = strip_ansi(SL.render_statusline({
+            "conversation_id": "stab-1", "terminal_width": 160,
+            "model": {"id": "Gemini 4 Neon (High)"},
+            "quota": {"3p-5h": full_quota["3p-5h"], "3p-weekly": full_quota["3p-weekly"]},
+        }, now_ts=1005.0, speed_override=(None, False)))
+        self.assertIn("86%", out3)
+        self.assertIn("96%", out3)
+
+        # 4. 超过 15s 仍无本家族桶：宽限过期，如实降级为 --
+        out4 = strip_ansi(SL.render_statusline({
+            "conversation_id": "stab-1", "terminal_width": 160,
+            "model": {"id": "Gemini 4 Neon (High)"},
+            "quota": {},
+        }, now_ts=1025.0, speed_override=(None, False)))
+        self.assertIn("5h --", out4)
+
+    def test_same_window_jitter_damped_and_real_reset_or_switch_instant(self):
+        def call(ts: float, model: str, g5: float, g5_reset: str = "2026-12-01T11:10:34Z", tp5: float = 0.78):
+            return strip_ansi(SL.render_statusline({
+                "conversation_id": "stab-2", "terminal_width": 160,
+                "model": {"id": model, "display_name": model},
+                "quota": {
+                    "gemini-5h": {"remaining_fraction": g5, "reset_time": g5_reset, "reset_in_seconds": 10000},
+                    "gemini-weekly": {"remaining_fraction": 0.95, "reset_time": "2026-12-08T06:10:34Z", "reset_in_seconds": 590000},
+                    "3p-5h": {"remaining_fraction": tp5, "reset_time": "2026-12-01T11:07:59Z", "reset_in_seconds": 9800},
+                    "3p-weekly": {"remaining_fraction": 0.69, "reset_time": "2026-12-07T19:52:10Z", "reset_in_seconds": 560000},
+                },
+            }, now_ts=ts, speed_override=(None, False)))
+
+        # 1. 基线 86%
+        self.assertIn("86%", call(1000.0, "Gemini 4 Neon (High)", 0.86))
+        # 2. 同窗口 2s 后小幅向上抖动到 88% -> 抑制，维持 86%
+        self.assertIn("86%", call(1002.0, "Gemini 4 Neon (High)", 0.88))
+        # 3. 4s 后正常下降到 85% -> 立刻跟进，全程无向上跳变
+        self.assertIn("85%", call(1004.0, "Gemini 4 Neon (High)", 0.85))
+        # 4. 真实持续返还 89%：首次挂起维持 85%，持续 10s+ 后如实放行 89%
+        self.assertIn("85%", call(1006.0, "Gemini 4 Neon (High)", 0.89))
+        self.assertIn("89%", call(1017.0, "Gemini 4 Neon (High)", 0.89))
+        # 5. 新窗口重置（reset_time 推进）：零延迟立刻展示 100%
+        self.assertIn("100%", call(1020.0, "Gemini 4 Neon (High)", 1.0, g5_reset="2026-12-01T16:10:34Z"))
+        # 6. 主动切换模型到 Claude：零延迟立刻切换为 3p-5h (78%)
+        out_claude = call(1022.0, "Claude Opus 5.5 (Medium)", 1.0, g5_reset="2026-12-01T16:10:34Z", tp5=0.78)
+        self.assertIn("78%", out_claude)
+        self.assertNotIn("100%", out_claude)
 
 
 class InstallerEndToEndTests(unittest.TestCase):

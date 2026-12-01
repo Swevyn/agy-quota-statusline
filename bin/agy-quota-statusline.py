@@ -32,6 +32,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 # 标准 ANSI 16 色，自动继承当前终端配色方案（Catppuccin / Tokyo Night / Solarized 等）
 RESET = "\033[0m"
 BOLD = "\033[1m"
+DIM = "\033[2m"
 
 FG_YELLOW = "\033[33m"
 FG_MAGENTA = "\033[35m"
@@ -151,6 +152,7 @@ def select_quota_buckets(
     quota: Any,
     model_obj: dict[str, Any] | None,
     now_utc: datetime,
+    fallback_family: str | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
     """从 quota 映射中智能提取当前模型的 (5h 桶, 周桶, 其他兜底桶)。"""
     if not isinstance(quota, dict) or not quota:
@@ -164,17 +166,17 @@ def select_quota_buckets(
     if not entries:
         return None, None, []
 
-    family = detect_model_family(model_obj)
+    family = detect_model_family(model_obj) or fallback_family
     if family:
         matched = [e for e in entries if bucket_matches_family(e[0], family)]
         if matched:
             entries = matched
         else:
-            # 未命中当前家族时，排除明确属于其他家族的桶，避免误显示别家额度
+            # 未命中当前家族时，严格排除明确属于其他家族的桶，绝不回退错显别家额度
             foreign = [f for f in ("gemini", "claude", "gpt") if f != family]
-            neutral = [e for e in entries if not any(bucket_matches_family(e[0], f) for f in foreign)]
-            if neutral:
-                entries = neutral
+            entries = [e for e in entries if not any(bucket_matches_family(e[0], f) for f in foreign)]
+            if not entries:
+                return None, None, []
 
     five_h: dict[str, Any] | None = None
     weekly: dict[str, Any] | None = None
@@ -213,27 +215,35 @@ def quota_color(pct: float) -> str:
     return FG_BRIGHT_GREEN
 
 
-def render_bar(pct: float, width: int = 8) -> str:
+def _split_bar_parts(pct: float, width: int = 8) -> tuple[str, str]:
+    """将百分比拆分为 (已填充细轨, 未填充底轨)，采用半格精度 (━ / ╸ / ─)。"""
+    if width <= 0:
+        return "", ""
     pct = clamp(pct, 0.0, 100.0)
-    scaled = pct / 100.0 * width
-    full = int(scaled)
-    rem = scaled - full
-    chars: list[str] = []
-    for i in range(width):
-        if i < full:
-            chars.append("█")
-        elif i == full and full < width:
-            if rem >= 0.75:
-                chars.append("▓")
-            elif rem >= 0.50:
-                chars.append("▒")
-            elif rem >= 0.25:
-                chars.append("░")
-            else:
-                chars.append("·")
-        else:
-            chars.append("·")
-    return "".join(chars)
+    units = int(round(pct / 100.0 * width * 2))
+    # 非零极低余量至少保留半格提示，避免与 0% 混淆
+    if pct > 0.0 and units == 0:
+        units = 1
+    full, half = divmod(units, 2)
+    filled = "━" * full + ("╸" if half else "")
+    empty = "─" * (width - full - half)
+    return filled, empty
+
+
+def render_bar(pct: float, width: int = 8) -> str:
+    filled, empty = _split_bar_parts(pct, width=width)
+    return f"{filled}{empty}"
+
+
+def format_bar(pct: float, width: int, color: str) -> str:
+    """渲染双色精工细轨进度条：前景为状态色粗线，背景为暗灰细轨。"""
+    filled, empty = _split_bar_parts(pct, width=width)
+    parts: list[str] = []
+    if filled:
+        parts.append(f"{color}{filled}{RESET}")
+    if empty:
+        parts.append(f"{DIM}{FG_GRAY}{empty}{RESET}")
+    return "".join(parts)
 
 
 def format_quota_segment(
@@ -260,8 +270,8 @@ def format_quota_segment(
         color = quota_color(pct)
         pct_text = f"{pct:.0f}%" if pct >= 10 or pct == 0 else f"{pct:.1f}%"
         if bar_width > 0:
-            bar = render_bar(pct, width=bar_width)
-            return f"{FG_GRAY}{label}{RESET} {color}{bar}{RESET} {color}{BOLD}{pct_text}{RESET}{reset_suffix}"
+            bar = format_bar(pct, width=bar_width, color=color)
+            return f"{FG_GRAY}{label}{RESET} {bar} {color}{BOLD}{pct_text}{RESET}{reset_suffix}"
         return f"{FG_GRAY}{label}{RESET} {color}{BOLD}{pct_text}{RESET}{reset_suffix}"
 
     amt = bucket.get("remaining_amount")
@@ -305,6 +315,12 @@ LIVE_SPEED_WINDOW_SECONDS = 15.0
 IDLE_SPEED_TTL_SECONDS = 900.0
 MIN_SAMPLE_DT = 0.1
 STREAM_CONTINUITY_SECONDS = 10.0
+
+# 额度防抖与短时丢桶保活参数
+QUOTA_GRACE_TTL_SECONDS = 15.0
+QUOTA_JITTER_MAX_DELTA = 0.08
+QUOTA_JITTER_CONFIRM_SECONDS = 10.0
+QUOTA_WINDOW_MATCH_TOLERANCE_SECONDS = 60.0
 
 
 def extract_output_tokens(ctx_obj: dict[str, Any] | None) -> int | None:
@@ -382,9 +398,11 @@ def compute_output_speed(
     path = state_file_path()
     state = load_speed_state(path)
     slot = state.get(conv_id) if isinstance(state.get(conv_id), dict) else None
+    preserved_quota = slot.get("quota_cache") if isinstance(slot, dict) and isinstance(slot.get("quota_cache"), dict) else None
+    preserved_family = slot.get("last_family") if isinstance(slot, dict) and isinstance(slot.get("last_family"), str) else None
 
-    if slot is None:
-        state[conv_id] = {
+    if slot is None or not isinstance(slot.get("last_tokens"), (int, float)):
+        new_slot: dict[str, Any] = {
             "last_tokens": cur_tokens,
             "last_ts": ts,
             "last_rate": None,
@@ -394,6 +412,11 @@ def compute_output_speed(
             "was_active": is_active,
             "updated_at": ts,
         }
+        if preserved_quota is not None:
+            new_slot["quota_cache"] = preserved_quota
+        if preserved_family is not None:
+            new_slot["last_family"] = preserved_family
+        state[conv_id] = new_slot
         save_speed_state(path, state)
         return None, False
 
@@ -411,7 +434,7 @@ def compute_output_speed(
 
     # 会话回滚（/rewind）或清零时重置计数基线，避免负速度
     if cur_tokens < last_tokens:
-        state[conv_id] = {
+        reset_slot: dict[str, Any] = {
             "last_tokens": cur_tokens,
             "last_ts": ts,
             "last_rate": None,
@@ -421,6 +444,11 @@ def compute_output_speed(
             "was_active": is_active,
             "updated_at": ts,
         }
+        if preserved_quota is not None:
+            reset_slot["quota_cache"] = preserved_quota
+        if preserved_family is not None:
+            reset_slot["last_family"] = preserved_family
+        state[conv_id] = reset_slot
         save_speed_state(path, state)
         return None, False
 
@@ -465,7 +493,7 @@ def compute_output_speed(
         turn_start_ts = None
         turn_start_tokens = cur_tokens
 
-    state[conv_id] = {
+    updated_slot: dict[str, Any] = {
         "last_tokens": int(last_tokens),
         "last_ts": float(last_ts),
         "last_rate": last_rate if isinstance(last_rate, (int, float)) else None,
@@ -475,6 +503,11 @@ def compute_output_speed(
         "was_active": is_active,
         "updated_at": ts,
     }
+    if preserved_quota is not None:
+        updated_slot["quota_cache"] = preserved_quota
+    if preserved_family is not None:
+        updated_slot["last_family"] = preserved_family
+    state[conv_id] = updated_slot
     save_speed_state(path, state)
 
     if not isinstance(last_rate, (int, float)) or last_rate <= 0:
@@ -605,13 +638,160 @@ def build_single_line(
     return f"{state_icon} {quota_str}"
 
 
+def _bucket_reset_epoch(bucket: dict[str, Any], now_ts: float) -> float | None:
+    raw_time = bucket.get("reset_time")
+    if isinstance(raw_time, str) and raw_time.strip():
+        try:
+            iso = raw_time.strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            pass
+    rsec = bucket.get("_reset_sec")
+    if isinstance(rsec, (int, float)):
+        return now_ts + float(rsec)
+    return None
+
+
+def _stabilize_single_bucket(
+    bucket: dict[str, Any] | None,
+    cached: dict[str, Any] | None,
+    now_ts: float,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """对单个额度桶执行短时丢桶保活与同窗口小幅向上抖动防抖。"""
+    if bucket is None:
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("bucket"), dict)
+            and isinstance(cached.get("updated_at"), (int, float))
+            and 0.0 <= (now_ts - float(cached["updated_at"])) <= QUOTA_GRACE_TTL_SECONDS
+        ):
+            rebuilt = dict(cached["bucket"])
+            c_ep = cached.get("reset_epoch")
+            if isinstance(c_ep, (int, float)):
+                rebuilt["_reset_sec"] = max(0, int(round(float(c_ep) - now_ts)))
+            return rebuilt, cached
+        return None, None
+
+    bid = str(bucket.get("_id") or "")
+    reset_ep = _bucket_reset_epoch(bucket, now_ts)
+    frac = bucket.get("remaining_fraction")
+
+    if not isinstance(frac, (int, float)) or bucket.get("disabled", False):
+        entry = {
+            "id": bid,
+            "fraction": None,
+            "reset_epoch": reset_ep,
+            "updated_at": now_ts,
+            "pending_since": None,
+            "bucket": dict(bucket),
+        }
+        return bucket, entry
+
+    frac_f = clamp(float(frac), 0.0, 1.0)
+    same_bucket = (
+        isinstance(cached, dict)
+        and cached.get("id") == bid
+        and isinstance(cached.get("fraction"), (int, float))
+    )
+    cached_ep = cached.get("reset_epoch") if same_bucket else None
+    if same_bucket:
+        if reset_ep is not None and isinstance(cached_ep, (int, float)):
+            same_window = abs(reset_ep - float(cached_ep)) <= QUOTA_WINDOW_MATCH_TOLERANCE_SECONDS
+        else:
+            same_window = reset_ep is None and cached_ep is None
+    else:
+        same_window = False
+
+    if same_window:
+        prev_f = float(cached["fraction"])
+        delta = frac_f - prev_f
+        if 0.0 < delta <= QUOTA_JITTER_MAX_DELTA:
+            pending_since = cached.get("pending_since")
+            if not isinstance(pending_since, (int, float)):
+                pending_since = now_ts
+            if (now_ts - float(pending_since)) < QUOTA_JITTER_CONFIRM_SECONDS:
+                held = {**bucket, "remaining_fraction": prev_f}
+                entry = {
+                    "id": bid,
+                    "fraction": prev_f,
+                    "reset_epoch": reset_ep if reset_ep is not None else cached_ep,
+                    "updated_at": now_ts,
+                    "pending_since": float(pending_since),
+                    "bucket": dict(held),
+                }
+                return held, entry
+
+    entry = {
+        "id": bid,
+        "fraction": frac_f,
+        "reset_epoch": reset_ep,
+        "updated_at": now_ts,
+        "pending_since": None,
+        "bucket": dict(bucket),
+    }
+    return bucket, entry
+
+
+def stabilize_quota_selection(
+    payload: dict[str, Any],
+    quota_obj: Any,
+    model_obj: dict[str, Any] | None,
+    now_utc: datetime,
+    now_ts: float,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
+    """结合会话状态记忆模型家族、过滤外家族串桶并平滑同窗口微抖动。"""
+    conv_id = str(payload.get("conversation_id") or payload.get("session_id") or "default").strip() or "default"
+    path = state_file_path()
+    state = load_speed_state(path)
+    slot = state.get(conv_id) if isinstance(state.get(conv_id), dict) else {}
+
+    explicit_family = detect_model_family(model_obj)
+    saved_family = slot.get("last_family") if isinstance(slot.get("last_family"), str) else None
+    effective_family = explicit_family or saved_family
+
+    five_h, weekly, others = select_quota_buckets(
+        quota_obj, model_obj, now_utc, fallback_family=saved_family
+    )
+
+    quota_cache = slot.get("quota_cache") if isinstance(slot.get("quota_cache"), dict) else {}
+    cache_family = quota_cache.get("family") if isinstance(quota_cache.get("family"), str) else None
+    # 明确切换到不同模型家族时立即切桶，不沿用旧家族缓存
+    if effective_family and cache_family and cache_family != effective_family:
+        prev_5h = None
+        prev_wk = None
+    else:
+        prev_5h = quota_cache.get("5h") if isinstance(quota_cache.get("5h"), dict) else None
+        prev_wk = quota_cache.get("weekly") if isinstance(quota_cache.get("weekly"), dict) else None
+
+    five_h, next_5h = _stabilize_single_bucket(five_h, prev_5h, now_ts)
+    weekly, next_wk = _stabilize_single_bucket(weekly, prev_wk, now_ts)
+
+    new_slot = dict(slot)
+    if effective_family:
+        new_slot["last_family"] = effective_family
+    new_slot["quota_cache"] = {
+        "family": effective_family,
+        "5h": next_5h,
+        "weekly": next_wk,
+    }
+    new_slot["updated_at"] = now_ts
+    state[conv_id] = new_slot
+    save_speed_state(path, state)
+    return five_h, weekly, others
+
+
 def render_statusline(
     payload: dict[str, Any],
     now_utc: datetime | None = None,
     now_ts: float | None = None,
     speed_override: tuple[float | None, bool] | None = None,
+    use_quota_state: bool = True,
 ) -> str:
     now = now_utc or datetime.now(timezone.utc)
+    ts = time.time() if now_ts is None else float(now_ts)
     en = is_english_mode()
     maybe_dump_debug(payload)
 
@@ -629,10 +809,13 @@ def render_statusline(
     if speed_override is not None:
         rate, is_live = speed_override
     else:
-        rate, is_live = compute_output_speed(payload, now_ts=now_ts)
+        rate, is_live = compute_output_speed(payload, now_ts=ts)
     speed_str = format_speed(rate, is_live)
 
-    five_h, weekly, others = select_quota_buckets(quota_obj, model_obj, now)
+    if use_quota_state:
+        five_h, weekly, others = stabilize_quota_selection(payload, quota_obj, model_obj, now, ts)
+    else:
+        five_h, weekly, others = select_quota_buckets(quota_obj, model_obj, now)
     has_any_quota = five_h is not None or weekly is not None or bool(others)
 
     # 严格单行：按终端实时宽度从完整到精简依次降级，优先保留 5h / 周额度与实时速度
@@ -694,7 +877,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"agy-quota-statusline {__version__}")
         return 0
     if "--demo" in args:
-        print(render_statusline(demo_payload(), speed_override=(84.6, True)))
+        print(render_statusline(demo_payload(), speed_override=(84.6, True), use_quota_state=False))
         return 0
 
     try:
