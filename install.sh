@@ -4,7 +4,7 @@ set -euo pipefail
 # Antigravity CLI (agy) 实时配额单行状态栏一键安装 / 卸载脚本
 # 支持远程 curl | bash 安装与本地仓库安装，自动写入 settings.json 实现每次启动自动带入。
 
-REPO="${AGY_STATUSLINE_REPO:-haoshiwei/agy-quota-statusline}"
+REPO="${AGY_STATUSLINE_REPO:-Swevyn/agy-quota-statusline}"
 REF="${AGY_STATUSLINE_REF:-main}"
 INSTALL_DIR="${AGY_STATUSLINE_INSTALL_DIR:-$HOME/.local/bin}"
 INSTALL_NAME="agy-quota-statusline"
