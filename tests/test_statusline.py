@@ -103,6 +103,42 @@ class StatuslineRenderTests(unittest.TestCase):
         # <=20% 触发亮红预警色 \033[91m
         self.assertIn("\033[91m", raw)
 
+    def test_third_party_model_uses_3p_buckets_not_gemini(self):
+        # 真实 agy 载荷：Claude 计入 3p-*，不得回退显示剩余更少的 gemini 桶
+        quota = {
+            "3p-5h": {"remaining_fraction": 0.8832314, "reset_in_seconds": 17688},
+            "3p-weekly": {"remaining_fraction": 0.9416157, "reset_in_seconds": 604488},
+            "gemini-5h": {"remaining_fraction": 0.009174467, "reset_in_seconds": 554},
+            "gemini-weekly": {"remaining_fraction": 0.14592627, "reset_in_seconds": 250273},
+        }
+        for model in ("Claude Opus 5.5 (Medium)", "GPT-OSS 120B"):
+            data = json.dumps({"model": {"id": model, "display_name": model},
+                               "terminal_width": 200, "quota": quota})
+            plain = strip_ansi(self.run_script(data))
+            self.assertIn("88%", plain, msg=model)
+            self.assertIn("94%", plain, msg=model)
+            self.assertNotIn("0.9%", plain, msg=model)
+            self.assertNotIn("15%", plain, msg=model)
+
+        # Gemini 模型仍只看 gemini-* 桶
+        data = json.dumps({"model": {"id": "gemini-4-neon"}, "terminal_width": 200, "quota": quota})
+        plain = strip_ansi(self.run_script(data))
+        self.assertIn("0.9%", plain)
+        self.assertIn("15%", plain)
+        self.assertNotIn("88%", plain)
+
+    def test_family_without_own_bucket_ignores_foreign_buckets(self):
+        data = json.dumps({
+            "model": {"id": "claude-x"}, "terminal_width": 200,
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.01, "reset_in_seconds": 600},
+                "pool-5h": {"remaining_fraction": 0.7, "reset_in_seconds": 9000},
+            },
+        })
+        plain = strip_ansi(self.run_script(data))
+        self.assertIn("70%", plain)
+        self.assertNotIn("1.0%", plain)
+
     def test_unknown_bucket_inferred_by_reset_seconds_and_iso_time(self):
         data = json.dumps({
             "agent_state": "tool_use",

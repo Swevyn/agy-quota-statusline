@@ -113,10 +113,12 @@ def bucket_matches_family(bucket_id: str, family: str) -> bool:
     bid = bucket_id.lower()
     if family == "gemini":
         return "gemini" in bid
+    # agy 将 Claude / GPT 等第三方模型合并计入 3p-* 额度桶
+    is_third_party = bid.startswith("3p")
     if family == "claude":
-        return "claude" in bid or "anthropic" in bid
+        return "claude" in bid or "anthropic" in bid or is_third_party
     if family == "gpt":
-        return "gpt" in bid or "openai" in bid or "oss" in bid
+        return "gpt" in bid or "openai" in bid or "oss" in bid or is_third_party
     return False
 
 
@@ -167,6 +169,12 @@ def select_quota_buckets(
         matched = [e for e in entries if bucket_matches_family(e[0], family)]
         if matched:
             entries = matched
+        else:
+            # 未命中当前家族时，排除明确属于其他家族的桶，避免误显示别家额度
+            foreign = [f for f in ("gemini", "claude", "gpt") if f != family]
+            neutral = [e for e in entries if not any(bucket_matches_family(e[0], f) for f in foreign)]
+            if neutral:
+                entries = neutral
 
     five_h: dict[str, Any] | None = None
     weekly: dict[str, Any] | None = None
