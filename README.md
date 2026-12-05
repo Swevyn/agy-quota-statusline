@@ -12,7 +12,7 @@
 - **双窗口实时配额**：同时展示 5h 窗口与周剩余额度、精细 Unicode 进度条、重置倒计时，按剩余比例自动切换绿（>50%）／黄（20%--50%）／红（≤20%）提示色。
 - **实时输出 token 速度**：基于 `context_window.total_output_tokens` 跨次采样计算生成速率，流式输出时采用 EMA 平滑并亮青高亮（`⚡85 t/s`），空闲后保留展示上一轮速率（`85 t/s`），并兼容批量上报与 `/rewind` 计数重置。
 - **缓存命中率与预计消耗价值（含烧钱红警）**：宽屏展示 Prompt Cache 命中率（`cache 73%`）；优先读取 `agy` 推送的 `cost.total_usd`，订阅套餐未返回 `cost` 时自动按模型公开目录价估算（`~$0.42`）；当单会话超阈值（默认 `$5`）或 2 分钟内短时骤增（≥150k token 或 ≥`$1.50`）时触发亮红 `[!]` 异常烧钱预警。
-- **本地 SQLite 会话账本与独立子命令**：利用 Python 标准库 `sqlite3` 按节流周期静默记录各会话消耗（仅保存末级项目名，绝不存绝对路径，兼容 `/rewind` 不缩水），随时用 `aq status` 与 `aq sessions --sort cost` 排查最烧钱对话。
+- **本地 SQLite 会话账本与多维度报表**：利用 Python 标准库 `sqlite3` 按节流周期静默记录会话与按日增量消耗（仅保存末级项目名，绝不存绝对路径，跨天精准拆分且兼容 `/rewind` 不缩水），随时用 `aq status`、`aq sessions --sort cost`、`aq daily`（12 周热力图）及 `aq weekly`／`aq monthly`（模型家族占比拆解）复盘消耗。
 - **多模型家族自动跟随**：根据当前活跃模型（Gemini／Claude／GPT 等）自动筛选对应配额桶，并按桶名关键字与 `reset_in_seconds` 双重推断周期。
 - **原生主题融合与高容错**：仅使用标准 ANSI 16 色与 Python 3 标准库，无第三方依赖，异常或数据库不可写时静默兜底零崩溃，不会触发 `agy` 30 次失败自动禁用。
 
@@ -62,7 +62,9 @@ aq --demo
 aq --version
 aq status                  # 近 24h / 7d / 历史累计消耗总览
 aq sessions --sort cost    # 按估算费用排行（支持 tokens|cache|time、--today、--week、--model、--json）
-aq sessions --demo         # 离线示例预览
+aq daily                   # 近 12 周终端日热力图与峰值汇总（支持 --weeks 4..26、--model、--demo、--json）
+aq weekly                  # 周度趋势与 Gemini / Claude / GPT 模型家族占比拆解（支持 --limit、--model）
+aq monthly                 # 月度趋势与模型家族消耗占比拆解（支持 --limit、--model）
 ```
 
 一键无痕卸载（自动删除脚本与托管的 `aq` 软链，并清理 `settings.json` 中由本插件写入的 `statusLine`，不会误删其他自定义状态栏）：

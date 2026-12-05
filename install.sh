@@ -212,5 +212,5 @@ echo "[preview]"
 "$TARGET_BIN" --demo
 echo ""
 echo "Installed successfully! New agy sessions will auto-load this status line."
-echo "CLI commands: aq status | aq sessions --sort cost"
+echo "CLI commands: aq status | aq sessions --sort cost | aq daily | aq weekly | aq monthly"
 echo "If agy is already open, run: /statusline $DISPLAY_CMD"

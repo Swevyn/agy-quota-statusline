@@ -11,6 +11,9 @@
 独立 CLI 子命令（亦可通过短别名 aq 调用）：
 - status   [--demo] [--json]
 - sessions [--sort cost|tokens|cache|time] [--limit N] [--today|--week] [--model STR] [--demo] [--json]
+- daily    [--weeks N] [--model STR] [--demo] [--json]
+- weekly   [--limit N] [--model STR] [--demo] [--json]
+- monthly  [--limit N] [--model STR] [--demo] [--json]
 - --demo / --version / --help
 
 环境变量配置（均为可选）：
@@ -23,7 +26,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import math
 import os
@@ -34,7 +37,7 @@ import time
 import unicodedata
 from typing import Any
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -812,6 +815,28 @@ def _init_ledger_schema(conn: Any) -> None:
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_cost ON sessions(cost_usd DESC)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_usage (
+            day TEXT NOT NULL,
+            model_family TEXT NOT NULL DEFAULT 'other',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_create_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            sessions_touched INTEGER NOT NULL DEFAULT 0,
+            burn_alerts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, model_family)
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_usage_day ON daily_usage(day DESC)")
+
+
+def _local_day_str(ts: float) -> str:
+    return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d")
 
 
 def _upsert_session_row(
@@ -839,9 +864,38 @@ def _upsert_session_row(
         os.makedirs(db_dir, exist_ok=True)
 
     total_tok = max(in_tok + out_tok, in_tok + out_tok + cache_read + cache_create if in_tok == 0 else in_tok + out_tok)
+    fam_key = (model_family or "").strip().lower() or "other"
+    day_key = _local_day_str(now_ts)
+
     conn = sqlite3.connect(db_path, timeout=0.5)
     try:
         _init_ledger_schema(conn)
+        prev = conn.execute(
+            """
+            SELECT input_tokens, output_tokens, cache_read_tokens, cache_create_tokens,
+                   total_tokens, cost_usd, burn_alert, last_seen
+            FROM sessions WHERE conversation_id = ?
+            """,
+            (conv_id,),
+        ).fetchone()
+
+        if prev is None:
+            d_in, d_out, d_cr, d_cc, d_tot = in_tok, out_tok, cache_read, cache_create, total_tok
+            d_usd = max(0.0, round(cost_usd, 6))
+            d_sess = 1
+            d_alert = 1 if burn_alert else 0
+        else:
+            p_in, p_out, p_cr, p_cc, p_tot, p_usd, p_alert, p_last = prev
+            d_in = max(0, in_tok - int(p_in or 0))
+            d_out = max(0, out_tok - int(p_out or 0))
+            d_cr = max(0, cache_read - int(p_cr or 0))
+            d_cc = max(0, cache_create - int(p_cc or 0))
+            d_tot = max(0, total_tok - int(p_tot or 0))
+            d_usd = max(0.0, round(cost_usd - float(p_usd or 0.0), 6))
+            prev_day = _local_day_str(float(p_last)) if isinstance(p_last, (int, float)) else ""
+            d_sess = 1 if (prev_day != day_key and (d_tot > 0 or d_usd > 0.0)) else 0
+            d_alert = 1 if (burn_alert and not int(p_alert or 0)) else 0
+
         conn.execute(
             """
             INSERT INTO sessions (
@@ -887,6 +941,27 @@ def _upsert_session_row(
                 1 if burn_alert else 0,
             ),
         )
+
+        if d_tot > 0 or d_usd > 0.0 or d_sess > 0 or d_alert > 0:
+            conn.execute(
+                """
+                INSERT INTO daily_usage (
+                    day, model_family, input_tokens, output_tokens,
+                    cache_read_tokens, cache_create_tokens, total_tokens,
+                    cost_usd, sessions_touched, burn_alerts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(day, model_family) DO UPDATE SET
+                    input_tokens = daily_usage.input_tokens + excluded.input_tokens,
+                    output_tokens = daily_usage.output_tokens + excluded.output_tokens,
+                    cache_read_tokens = daily_usage.cache_read_tokens + excluded.cache_read_tokens,
+                    cache_create_tokens = daily_usage.cache_create_tokens + excluded.cache_create_tokens,
+                    total_tokens = daily_usage.total_tokens + excluded.total_tokens,
+                    cost_usd = ROUND(daily_usage.cost_usd + excluded.cost_usd, 6),
+                    sessions_touched = daily_usage.sessions_touched + excluded.sessions_touched,
+                    burn_alerts = daily_usage.burn_alerts + excluded.burn_alerts
+                """,
+                (day_key, fam_key, d_in, d_out, d_cr, d_cc, d_tot, d_usd, d_sess, d_alert),
+            )
         conn.commit()
     finally:
         conn.close()
@@ -1697,6 +1772,494 @@ def render_status_summary(rows: list[dict[str, Any]], en: bool = False, now_ts: 
     return "\n".join(lines)
 
 
+def load_daily_rows(db_path: str | None = None) -> list[dict[str, Any]]:
+    """读取按日增量表 daily_usage；若旧库仅有 sessions 记录则自动按 last_seen 本地日期兜底聚合。"""
+    path = db_path if db_path is not None else db_file_path()
+    if not path or not os.path.exists(path):
+        return []
+    import sqlite3
+
+    conn = sqlite3.connect(path, timeout=1.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        _init_ledger_schema(conn)
+        rows = [dict(r) for r in conn.execute("SELECT * FROM daily_usage ORDER BY day DESC").fetchall()]
+        if rows:
+            return rows
+        # 兼容 v0.4.0 既有账本：无 daily_usage 时从 sessions 回退按日汇总
+        sess_rows = [dict(r) for r in conn.execute("SELECT * FROM sessions").fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+    if not sess_rows:
+        return []
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for s in sess_rows:
+        last_ts = float(s.get("last_seen") or 0.0)
+        if last_ts <= 0.0:
+            continue
+        day_k = _local_day_str(last_ts)
+        fam_k = str(s.get("model_family") or "").strip().lower() or "other"
+        key = (day_k, fam_k)
+        slot = grouped.setdefault(
+            key,
+            {
+                "day": day_k,
+                "model_family": fam_k,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_create_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+                "sessions_touched": 0,
+                "burn_alerts": 0,
+            },
+        )
+        slot["input_tokens"] += int(s.get("input_tokens") or 0)
+        slot["output_tokens"] += int(s.get("output_tokens") or 0)
+        slot["cache_read_tokens"] += int(s.get("cache_read_tokens") or 0)
+        slot["cache_create_tokens"] += int(s.get("cache_create_tokens") or 0)
+        slot["total_tokens"] += int(s.get("total_tokens") or 0)
+        slot["cost_usd"] = round(slot["cost_usd"] + float(s.get("cost_usd") or 0.0), 6)
+        slot["sessions_touched"] += 1
+        slot["burn_alerts"] += 1 if s.get("burn_alert") else 0
+    return sorted(grouped.values(), key=lambda x: x["day"], reverse=True)
+
+
+def demo_daily_rows(today_date: date | None = None, weeks: int = 12) -> list[dict[str, Any]]:
+    """生成有机分布的多周多模型家族离线演示日数据（用于 daily/weekly/monthly --demo）。"""
+    today = today_date or date.today()
+    total_days = max(weeks * 7, 150)
+    rows: list[dict[str, Any]] = []
+    # 确定性伪随机权重，呈现真实工作日高、周末低的节奏
+    for offset in range(total_days):
+        d = today - timedelta(days=offset)
+        wd = d.weekday()
+        seed = (d.year * 37 + d.month * 101 + d.day * 29) % 17
+        if wd >= 5 and seed < 9:
+            continue
+        if wd < 5 and seed == 0:
+            continue
+        base_tok = (85_000 + seed * 28_000) * (1.25 if wd in (1, 2, 3) else 0.72)
+        if offset in (2, 11, 27):
+            base_tok *= 1.85  # 模拟高峰日
+
+        # 按模型家族拆分（Gemini 约 58%，Claude 约 32%，GPT 约 10%）
+        splits = [
+            ("gemini", 0.58, 3.0 / 1_000_000.0, 0.72),
+            ("claude", 0.32, 5.2 / 1_000_000.0, 0.61),
+            ("gpt", 0.10, 2.4 / 1_000_000.0, 0.50),
+        ]
+        day_str = d.strftime("%Y-%m-%d")
+        for fam, ratio, rate_per_tok, cache_ratio in splits:
+            if fam == "gpt" and seed % 3 != 0:
+                continue
+            tot = int(base_tok * ratio)
+            if tot <= 0:
+                continue
+            out_t = int(tot * 0.14)
+            in_t = tot - out_t
+            cr_t = int(in_t * cache_ratio)
+            cc_t = int(in_t * 0.06)
+            usd = round(tot * rate_per_tok, 4)
+            rows.append(
+                {
+                    "day": day_str,
+                    "model_family": fam,
+                    "input_tokens": in_t,
+                    "output_tokens": out_t,
+                    "cache_read_tokens": cr_t,
+                    "cache_create_tokens": cc_t,
+                    "total_tokens": tot,
+                    "cost_usd": usd,
+                    "sessions_touched": 1 + (seed % 3 if fam == "gemini" else 0),
+                    "burn_alerts": 1 if (offset == 2 and fam == "claude") else 0,
+                }
+            )
+    return rows
+
+
+def _filter_daily_rows(rows: list[dict[str, Any]], model_substr: str | None = None) -> list[dict[str, Any]]:
+    m_low = (model_substr or "").strip().lower()
+    if not m_low:
+        return list(rows)
+    return [r for r in rows if m_low in str(r.get("model_family") or "").lower()]
+
+
+def _calc_cache_pct(inp: int, cr: int, cc: int) -> float | None:
+    if cr <= 0:
+        return None
+    denom = max(inp, cr + cc) if inp > 0 else (cr + cc)
+    return clamp((cr / denom) * 100.0, 0.0, 100.0) if denom > 0 else None
+
+
+def _heat_level(tokens: int, max_tokens: int) -> int:
+    if tokens <= 0 or max_tokens <= 0:
+        return 0
+    ratio = tokens / float(max_tokens)
+    if ratio <= 0.25:
+        return 1
+    if ratio <= 0.55:
+        return 2
+    if ratio <= 0.82:
+        return 3
+    return 4
+
+
+def _heat_cell(level: int) -> str:
+    if level <= 0:
+        return f"{FG_GRAY}· {RESET}"
+    if level == 1:
+        return f"{FG_CYAN}▪ {RESET}"
+    if level == 2:
+        return f"{FG_GREEN}■ {RESET}"
+    if level == 3:
+        return f"{FG_BRIGHT_YELLOW}■ {RESET}"
+    return f"{FG_BRIGHT_RED}■ {RESET}"
+
+
+def render_daily_heatmap(
+    rows: list[dict[str, Any]],
+    weeks: int = 12,
+    en: bool = False,
+    today_date: date | None = None,
+) -> str:
+    """渲染 N 周 GitHub 风格标准 ANSI 16 色终端日热力图及周期汇总。"""
+    weeks = max(4, min(26, int(weeks)))
+    today = today_date or date.today()
+    if not rows:
+        return (
+            f"{FG_GRAY}No local daily usage records yet. Use agy with statusLine enabled, or run `daily --demo`.{RESET}"
+            if en
+            else f"{FG_GRAY}暂无本地按日消耗记录。正常使用 agy 后将自动按日累加，或运行 `daily --demo` 预览。{RESET}"
+        )
+
+    # 按自然周（周一为第 0 行）对齐网格
+    end_sunday = today + timedelta(days=(6 - today.weekday()))
+    start_monday = end_sunday - timedelta(days=weeks * 7 - 1)
+
+    by_day: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        dk = str(r.get("day") or "")
+        if not dk:
+            continue
+        slot = by_day.setdefault(
+            dk,
+            {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_create_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+                "sessions_touched": 0,
+                "burn_alerts": 0,
+            },
+        )
+        slot["input_tokens"] += int(r.get("input_tokens") or 0)
+        slot["output_tokens"] += int(r.get("output_tokens") or 0)
+        slot["cache_read_tokens"] += int(r.get("cache_read_tokens") or 0)
+        slot["cache_create_tokens"] += int(r.get("cache_create_tokens") or 0)
+        slot["total_tokens"] += int(r.get("total_tokens") or 0)
+        slot["cost_usd"] += float(r.get("cost_usd") or 0.0)
+        slot["sessions_touched"] += int(r.get("sessions_touched") or 0)
+        slot["burn_alerts"] += int(r.get("burn_alerts") or 0)
+
+    # 计算窗口内指标与峰值
+    win_tok = 0
+    win_in = 0
+    win_cr = 0
+    win_cc = 0
+    win_usd = 0.0
+    win_alerts = 0
+    active_days = 0
+    max_day_tok = 0
+    peak_day = ""
+    peak_usd = 0.0
+
+    wk7_start = today - timedelta(days=6)
+    wk7_tok = 0
+    wk7_usd = 0.0
+    wk7_in = 0
+    wk7_cr = 0
+    wk7_cc = 0
+    wk7_days = 0
+
+    for offset in range(weeks * 7):
+        d = start_monday + timedelta(days=offset)
+        if d > today:
+            continue
+        dk = d.strftime("%Y-%m-%d")
+        info = by_day.get(dk)
+        if not info or info["total_tokens"] <= 0:
+            continue
+        t = info["total_tokens"]
+        u = info["cost_usd"]
+        active_days += 1
+        win_tok += t
+        win_in += info["input_tokens"]
+        win_cr += info["cache_read_tokens"]
+        win_cc += info["cache_create_tokens"]
+        win_usd += u
+        win_alerts += info["burn_alerts"]
+        if t > max_day_tok:
+            max_day_tok = t
+            peak_day = dk
+            peak_usd = u
+        if d >= wk7_start:
+            wk7_days += 1
+            wk7_tok += t
+            wk7_usd += u
+            wk7_in += info["input_tokens"]
+            wk7_cr += info["cache_read_tokens"]
+            wk7_cc += info["cache_create_tokens"]
+
+    # 月份刻度行
+    month_chars = [" "] * (weeks * 2 + 4)
+    last_month = -1
+    for col in range(weeks):
+        col_date = start_monday + timedelta(days=col * 7)
+        if col_date.month != last_month:
+            last_month = col_date.month
+            lbl = col_date.strftime("%b") if en else f"{col_date.month}月"
+            pos = col * 2
+            if pos + len(lbl) < len(month_chars):
+                for j, ch in enumerate(lbl):
+                    month_chars[pos + j] = ch
+    month_line = "     " + f"{FG_GRAY}{''.join(month_chars).rstrip()}{RESET}"
+
+    day_labels = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun") if en else ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+    grid_lines = [month_line]
+    for row_idx in range(7):
+        lbl = day_labels[row_idx] if row_idx in (0, 2, 4, 6) else ""
+        prefix = _pad_visible(f"{FG_GRAY}{lbl}{RESET}", 4) + " "
+        cells: list[str] = []
+        for col in range(weeks):
+            d = start_monday + timedelta(days=col * 7 + row_idx)
+            if d > today:
+                cells.append("  ")
+            else:
+                dk = d.strftime("%Y-%m-%d")
+                tok = by_day[dk]["total_tokens"] if dk in by_day else 0
+                cells.append(_heat_cell(_heat_level(tok, max_day_tok)))
+        grid_lines.append(prefix + "".join(cells).rstrip())
+
+    legend = (
+        f"     {FG_GRAY}{'Less' if en else '少'} "
+        + "".join(_heat_cell(lv) for lv in range(5)).rstrip()
+        + f" {FG_GRAY}{'More' if en else '多'}{RESET}"
+    )
+
+    title = (
+        f"{BOLD}{FG_CYAN}agy-quota-statusline · Daily Token Heatmap (Last {weeks} Weeks){RESET}"
+        if en
+        else f"{BOLD}{FG_CYAN}agy-quota-statusline · 每日消耗热力图（近 {weeks} 周）{RESET}"
+    )
+    divider = f"{FG_GRAY}{'─' * 66}{RESET}"
+
+    c7 = _calc_cache_pct(wk7_in, wk7_cr, wk7_cc)
+    cw = _calc_cache_pct(win_in, win_cr, win_cc)
+    c7_str = f"{c7:.0f}%" if c7 is not None else "--"
+    cw_str = f"{cw:.0f}%" if cw is not None else "--"
+    peak_str = (
+        f"{peak_day} ({format_compact_tokens(max_day_tok)}, ~${peak_usd:.2f})"
+        if peak_day
+        else "--"
+    )
+
+    if en:
+        s1 = (
+            f"{BOLD}Last 7d:{RESET} {format_compact_tokens(wk7_tok)}  ·  "
+            f"{FG_GREEN}~${wk7_usd:.2f}{RESET}  ·  "
+            f"{FG_GRAY}cache{RESET} {FG_CYAN}{c7_str}{RESET}  ·  {wk7_days} active days"
+        )
+        s2 = (
+            f"{BOLD}{weeks}w Total:{RESET} {format_compact_tokens(win_tok)}  ·  "
+            f"{FG_BRIGHT_YELLOW}~${win_usd:.2f}{RESET}  ·  "
+            f"{FG_GRAY}cache{RESET} {FG_CYAN}{cw_str}{RESET}  ·  {active_days} active days"
+        )
+        s3 = f"{FG_GRAY}Peak day:{RESET} {BOLD}{peak_str}{RESET}" + (
+            f"  ·  {FG_BRIGHT_RED}[!] {win_alerts} burn alert(s){RESET}" if win_alerts > 0 else ""
+        )
+    else:
+        s1 = (
+            f"{BOLD}近 7 天：{RESET}{format_compact_tokens(wk7_tok)}  ·  "
+            f"{FG_GREEN}~${wk7_usd:.2f}{RESET}  ·  "
+            f"{FG_GRAY}cache{RESET} {FG_CYAN}{c7_str}{RESET}  ·  活跃 {wk7_days} 天"
+        )
+        s2 = (
+            f"{BOLD}近 {weeks} 周：{RESET}{format_compact_tokens(win_tok)}  ·  "
+            f"{FG_BRIGHT_YELLOW}~${win_usd:.2f}{RESET}  ·  "
+            f"{FG_GRAY}cache{RESET} {FG_CYAN}{cw_str}{RESET}  ·  活跃 {active_days} 天"
+        )
+        s3 = f"{FG_GRAY}单日峰值：{RESET}{BOLD}{peak_str}{RESET}" + (
+            f"  ·  {FG_BRIGHT_RED}[!] 烧钱红警 {win_alerts} 次{RESET}" if win_alerts > 0 else ""
+        )
+
+    return "\n".join([title, divider, *grid_lines, "", legend, divider, s1, s2, s3])
+
+
+def _aggregate_periods(rows: list[dict[str, Any]], period: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按 weekly (YYYY-Www) 或 monthly (YYYY-MM) 聚合周期行及对应模型家族占比。"""
+    buckets: dict[str, dict[str, Any]] = {}
+    day_sets: dict[str, set[str]] = {}
+
+    for r in rows:
+        dk = str(r.get("day") or "")
+        if len(dk) < 10:
+            continue
+        try:
+            d = date.fromisoformat(dk[:10])
+        except ValueError:
+            continue
+        if period == "weekly":
+            iso = d.isocalendar()
+            pkey = f"{iso.year}-W{iso.week:02d}"
+        else:
+            pkey = dk[:7]
+
+        slot = buckets.setdefault(
+            pkey,
+            {
+                "period": pkey,
+                "active_days": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_create_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+                "burn_alerts": 0,
+                "by_family": {},
+            },
+        )
+        tok = int(r.get("total_tokens") or 0)
+        usd = float(r.get("cost_usd") or 0.0)
+        if tok > 0 or usd > 0.0:
+            day_sets.setdefault(pkey, set()).add(dk[:10])
+        slot["input_tokens"] += int(r.get("input_tokens") or 0)
+        slot["output_tokens"] += int(r.get("output_tokens") or 0)
+        slot["cache_read_tokens"] += int(r.get("cache_read_tokens") or 0)
+        slot["cache_create_tokens"] += int(r.get("cache_create_tokens") or 0)
+        slot["total_tokens"] += tok
+        slot["cost_usd"] = round(slot["cost_usd"] + usd, 6)
+        slot["burn_alerts"] += int(r.get("burn_alerts") or 0)
+
+        fam = str(r.get("model_family") or "").strip().lower() or "other"
+        fslot = slot["by_family"].setdefault(fam, {"family": fam, "total_tokens": 0, "cost_usd": 0.0})
+        fslot["total_tokens"] += tok
+        fslot["cost_usd"] = round(fslot["cost_usd"] + usd, 6)
+
+    for pkey, slot in buckets.items():
+        slot["active_days"] = len(day_sets.get(pkey, set()))
+
+    ordered = sorted(buckets.values(), key=lambda x: x["period"], reverse=True)
+    return ordered, []
+
+
+def render_period_report(
+    rows: list[dict[str, Any]],
+    period: str = "weekly",
+    limit: int = 8,
+    en: bool = False,
+) -> str:
+    """渲染 weekly / monthly 周期趋势表与底部模型家族消耗拆解条。"""
+    ordered, _ = _aggregate_periods(rows, period)
+    selected = ordered[: max(1, limit)]
+    if not selected:
+        cmd = "weekly" if period == "weekly" else "monthly"
+        return (
+            f"{FG_GRAY}No local {cmd} records yet. Use agy with statusLine enabled, or run `{cmd} --demo`.{RESET}"
+            if en
+            else f"{FG_GRAY}暂无本地{'周' if period == 'weekly' else '月'}度消耗记录，或运行 `{cmd} --demo` 预览。{RESET}"
+        )
+
+    max_tok = max((s["total_tokens"] for s in selected), default=1) or 1
+    if period == "weekly":
+        title = (
+            f"{BOLD}{FG_CYAN}agy-quota-statusline · Weekly Usage (Last {len(selected)} Weeks){RESET}"
+            if en
+            else f"{BOLD}{FG_CYAN}agy-quota-statusline · 周度消耗报表（近 {len(selected)} 周）{RESET}"
+        )
+    else:
+        title = (
+            f"{BOLD}{FG_CYAN}agy-quota-statusline · Monthly Usage (Last {len(selected)} Months){RESET}"
+            if en
+            else f"{BOLD}{FG_CYAN}agy-quota-statusline · 月度消耗报表（近 {len(selected)} 个月）{RESET}"
+        )
+
+    divider = f"{FG_GRAY}{'─' * 74}{RESET}"
+    hdr = (
+        f"{FG_GRAY}"
+        + _pad_visible("PERIOD" if en else "周期", 10) + " "
+        + _pad_visible("DAYS" if en else "天数", 5, "right") + "  "
+        + _pad_visible("TOKENS", 9, "right") + "  "
+        + _pad_visible("CACHE", 6, "right") + "  "
+        + _pad_visible("EST. USD", 10, "right") + "  "
+        + _pad_visible("TREND" if en else "趋势", 16)
+        + f"{RESET}"
+    )
+    lines = [title, divider, hdr, divider]
+
+    fam_totals: dict[str, dict[str, Any]] = {}
+    grand_tok = 0
+    grand_usd = 0.0
+
+    for idx, s in enumerate(selected):
+        tok = s["total_tokens"]
+        usd = s["cost_usd"]
+        grand_tok += tok
+        grand_usd += usd
+        for fam, fdata in s["by_family"].items():
+            ft = fam_totals.setdefault(fam, {"family": fam, "total_tokens": 0, "cost_usd": 0.0})
+            ft["total_tokens"] += fdata["total_tokens"]
+            ft["cost_usd"] += fdata["cost_usd"]
+
+        c_pct = _calc_cache_pct(s["input_tokens"], s["cache_read_tokens"], s["cache_create_tokens"])
+        c_str = f"{c_pct:.0f}%" if c_pct is not None else "--"
+        bar_pct = clamp((tok / float(max_tok)) * 100.0, 0.0, 100.0)
+        bar_col = FG_BRIGHT_YELLOW if idx == 0 else FG_CYAN
+        bar_str = format_bar(bar_pct, 14, bar_col)
+        usd_col = FG_BRIGHT_RED if usd >= 25.0 else (FG_BRIGHT_YELLOW if usd >= 10.0 else FG_GREEN)
+        p_lbl = f"{BOLD}{FG_WHITE}{s['period']}{RESET}" if idx == 0 else s["period"]
+
+        lines.append(
+            _pad_visible(p_lbl, 10) + " "
+            + _pad_visible(str(s["active_days"]), 5, "right") + "  "
+            + _pad_visible(format_compact_tokens(tok), 9, "right") + "  "
+            + _pad_visible(f"{FG_CYAN}{c_str}{RESET}", 6, "right") + "  "
+            + _pad_visible(f"{usd_col}~${usd:.2f}{RESET}", 10, "right") + "  "
+            + bar_str
+        )
+
+    lines.append(divider)
+    fam_hdr = (
+        f"{BOLD}Model Family Breakdown{RESET} ({format_compact_tokens(grand_tok)}, {FG_GREEN}~${grand_usd:.2f}{RESET})"
+        if en
+        else f"{BOLD}模型家族消耗占比{RESET}（合计 {format_compact_tokens(grand_tok)}，{FG_GREEN}~${grand_usd:.2f}{RESET}）"
+    )
+    lines.append(fam_hdr)
+
+    fam_colors = {"gemini": FG_CYAN, "claude": FG_MAGENTA, "gpt": FG_GREEN, "other": FG_GRAY}
+    for fdata in sorted(fam_totals.values(), key=lambda x: x["total_tokens"], reverse=True):
+        share = (fdata["total_tokens"] / float(grand_tok) * 100.0) if grand_tok > 0 else 0.0
+        fcol = fam_colors.get(fdata["family"], FG_GRAY)
+        fbar = format_bar(share, 14, fcol)
+        lines.append(
+            "  "
+            + _pad_visible(f"{fcol}{fdata['family']}{RESET}", 9) + " "
+            + fbar + " "
+            + _pad_visible(f"{share:4.0f}%", 5, "right") + "  "
+            + _pad_visible(format_compact_tokens(fdata["total_tokens"]), 9, "right") + "  "
+            + _pad_visible(f"~${fdata['cost_usd']:.2f}", 9, "right")
+        )
+
+    return "\n".join(lines)
+
+
 def print_help() -> None:
     print(
         f"""agy-quota-statusline {__version__} (alias: aq)
@@ -1705,21 +2268,24 @@ Usage:
   agy-quota-statusline                 Read agy JSON from stdin and render single-line status bar
   agy-quota-statusline status [FLAGS]  Show local 24h / 7d / all-time token & cost summary
   agy-quota-statusline sessions [FLAGS] Rank sessions by cost, tokens, cache hit, or recency
+  agy-quota-statusline daily [FLAGS]   Render N-week terminal token heatmap & peak summary
+  agy-quota-statusline weekly [FLAGS]  Show weekly usage trend & model family breakdown
+  agy-quota-statusline monthly [FLAGS] Show monthly usage trend & model family breakdown
   agy-quota-statusline --demo          Preview single-line status bar offline
   agy-quota-statusline --version       Print version
 
 Flags for `sessions`:
   --sort cost|tokens|cache|time   Sort order (default: cost)
   --limit N                       Max rows to show (default: 10)
-  --today                         Filter to last 24 hours
-  --week                          Filter to last 7 days
+  --today / --week                Filter to last 24h or 7d
   --model NAME                    Filter by model substring (e.g. claude, gemini)
-  --demo                          Preview with sample ledger data
-  --json                          Output structured JSON
+  --demo / --json                 Preview sample data or output JSON
 
-Flags for `status`:
-  --demo                          Preview with sample ledger data
-  --json                          Output structured JSON
+Flags for `daily` / `weekly` / `monthly`:
+  --weeks N                       Weeks in `daily` heatmap (4--26, default: 12)
+  --limit N                       Periods in `weekly` (default: 8) / `monthly` (default: 6)
+  --model NAME                    Filter by model family substring (gemini, claude, gpt)
+  --demo / --json                 Preview sample data or output JSON
 
 Environment:
   AGY_STATUSLINE_LANG=zh|en       UI language (default: zh)
@@ -1821,6 +2387,109 @@ def _run_cli_subcommand(args: list[str]) -> int:
             print(render_sessions_report(ordered, sort_key=sort_key, limit=limit, en=en))
         return 0
 
+    if sub == "daily":
+        weeks = 12
+        model_substr = None
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--weeks" and i + 1 < len(rest):
+                try:
+                    weeks = int(rest[i + 1])
+                except ValueError:
+                    print(f"Invalid --weeks value: {rest[i + 1]}", file=sys.stderr)
+                    return 2
+                i += 2
+            elif tok.startswith("--weeks="):
+                try:
+                    weeks = int(tok.split("=", 1)[1])
+                except ValueError:
+                    print(f"Invalid --weeks value: {tok}", file=sys.stderr)
+                    return 2
+                i += 1
+            elif tok == "--model" and i + 1 < len(rest):
+                model_substr = rest[i + 1]
+                i += 2
+            elif tok.startswith("--model="):
+                model_substr = tok.split("=", 1)[1]
+                i += 1
+            elif tok in ("--demo", "--json"):
+                i += 1
+            elif tok in ("-h", "--help"):
+                print_help()
+                return 0
+            else:
+                print(f"Unknown option for daily: {tok}", file=sys.stderr)
+                return 2
+
+        if weeks < 4 or weeks > 26:
+            print(f"Invalid --weeks value: {weeks} (must be between 4 and 26)", file=sys.stderr)
+            return 2
+
+        raw_rows = demo_daily_rows(weeks=weeks) if use_demo else load_daily_rows()
+        filtered = _filter_daily_rows(raw_rows, model_substr=model_substr)
+        if as_json:
+            by_day: dict[str, dict[str, Any]] = {}
+            for r in filtered:
+                dk = r["day"]
+                s = by_day.setdefault(dk, {"day": dk, "total_tokens": 0, "cost_usd": 0.0, "burn_alerts": 0})
+                s["total_tokens"] += int(r.get("total_tokens") or 0)
+                s["cost_usd"] = round(s["cost_usd"] + float(r.get("cost_usd") or 0.0), 6)
+                s["burn_alerts"] += int(r.get("burn_alerts") or 0)
+            days_list = sorted(by_day.values(), key=lambda x: x["day"], reverse=True)
+            print(json.dumps({"weeks": weeks, "days": days_list}, ensure_ascii=False, indent=2))
+        else:
+            print(render_daily_heatmap(filtered, weeks=weeks, en=en))
+        return 0
+
+    if sub in ("weekly", "monthly"):
+        limit = 8 if sub == "weekly" else 6
+        model_substr = None
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--limit" and i + 1 < len(rest):
+                try:
+                    limit = int(rest[i + 1])
+                except ValueError:
+                    print(f"Invalid --limit value: {rest[i + 1]}", file=sys.stderr)
+                    return 2
+                i += 2
+            elif tok.startswith("--limit="):
+                try:
+                    limit = int(tok.split("=", 1)[1])
+                except ValueError:
+                    print(f"Invalid --limit value: {tok}", file=sys.stderr)
+                    return 2
+                i += 1
+            elif tok == "--model" and i + 1 < len(rest):
+                model_substr = rest[i + 1]
+                i += 2
+            elif tok.startswith("--model="):
+                model_substr = tok.split("=", 1)[1]
+                i += 1
+            elif tok in ("--demo", "--json"):
+                i += 1
+            elif tok in ("-h", "--help"):
+                print_help()
+                return 0
+            else:
+                print(f"Unknown option for {sub}: {tok}", file=sys.stderr)
+                return 2
+
+        if limit < 1 or limit > 52:
+            print(f"Invalid --limit value: {limit} (must be between 1 and 52)", file=sys.stderr)
+            return 2
+
+        raw_rows = demo_daily_rows(weeks=24) if use_demo else load_daily_rows()
+        filtered = _filter_daily_rows(raw_rows, model_substr=model_substr)
+        if as_json:
+            ordered, _ = _aggregate_periods(filtered, sub)
+            print(json.dumps({"period": sub, "count": len(ordered[:limit]), "items": ordered[:limit]}, ensure_ascii=False, indent=2))
+        else:
+            print(render_period_report(filtered, period=sub, limit=limit, en=en))
+        return 0
+
     print(f"Unknown command: {sub}\nRun `agy-quota-statusline --help` for usage.", file=sys.stderr)
     return 2
 
@@ -1830,7 +2499,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--version" in args or "-v" in args:
         print(f"agy-quota-statusline {__version__}")
         return 0
-    if args and args[0] in ("status", "sessions", "help", "-h", "--help"):
+    if args and args[0] in ("status", "sessions", "daily", "weekly", "monthly", "help", "-h", "--help"):
         return _run_cli_subcommand(args)
     if "--demo" in args:
         print(

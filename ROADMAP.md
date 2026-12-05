@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已完成 Phase 1（v0.4.0：轻量 SQLite 本地账本、状态栏缓存命中率与烧钱预警、`status`／`sessions` 子命令与 `aq` 短别名）开发、全量测试与本地部署，等待确认是否推送远端及启动 Phase 2（v0.5.0 热力图与周期报表）。
+已完成 Phase 2（v0.5.0：按日增量表 `daily_usage`、`aq daily` 12 周终端热力图与 `aq weekly`／`monthly` 模型家族占比报表）开发、全量测试与本地部署，等待确认是否推送远端及启动 Phase 3（v0.6.0 实时分屏侧边栏）。
 
 ## 进行中
 
@@ -12,7 +12,6 @@
 
 ## 待办
 
-- Phase 2（v0.5.0）：`daily` 12 周终端热力图与 `weekly`／`monthly` 模型维度消耗报表
 - Phase 3（v0.6.0）：纯标准库 `sidebar` 多会话实时侧边栏与 iTerm2／Ghostty／tmux 一键 1/3 分屏
 - Phase 4（v0.7.0）：跨 Agent 只读 Adapter（可选接入 Claude Code / Codex 本地日志）
 - 持续观察实机 `5h` 倒计时偶发「即将重置」现象与防抖参数（10s / 8%）在长会话中的体感
@@ -23,6 +22,8 @@
 
 ## 最近完成
 
+- 2026-12-06 02:51：完成 Phase 2（v0.5.0）：新增按日增量统计表 `daily_usage`（跨天精准记增量、防 `/rewind` 扣减、老库无日表自动回退 `sessions` 聚合）、`aq daily` 12 周 ANSI 终端日热力图与峰值汇总、`aq weekly`／`aq monthly` 周期双色细轨趋势表与模型家族占比拆解，全命令支持中英双语、`--demo` 与 `--json`
+- 2026-12-06 02:48：推送 v0.4.0（`c9d7a43..15afeb6`）至远端 `Swevyn/agy-quota-statusline`
 - 2026-12-06 02:40：完成 Phase 1（v0.4.0）：新增零依赖标准库 SQLite 本地会话账本（3 秒节流落盘、`/rewind` 峰值保护、仅存末级目录名脱敏）、状态栏宽屏 `cache %` 与异常烧钱 `[!]` 红警（超阈值或 2 分钟短时骤增）、`status` 与 `sessions` CLI 子命令及 `install.sh` 托管 `aq` 短别名
 - 2026-12-06 02:18：新增预计消耗 token 价值显示（v0.3.0）：优先读取 `agy` 上报的 `cost.total_usd`，在订阅套餐返回 `cost: null` 时自动按模型公开 API 目录价与 `context_window` token 数兜底估算，支持渐进色与多档窄屏单行降级
 - 2026-12-01 16:21：重设计进度条为双色半格细轨（`━` / `╸` + 暗灰 `─`），并修复外家族桶泄漏、瞬时缺模型跨家族回退及同窗口短时回弹抖动问题
@@ -34,7 +35,8 @@
 
 ## 最近验证
 
-- 2026-12-06 02:40：运行 `python3 -m unittest discover -s tests -v`（27/27 通过，含缓存命中率、烧钱绝对阈值与短时骤增预警、SQLite 节流与 `/rewind` 峰值保护、不可写 DB 静默兜底、`status`/`sessions` 子命令筛选与异常码及 `aq` 软链安装卸载保护）、`bash -n install.sh`、中英文 `--demo` 实测及 20 次冷启动延迟压测（均值 ~91 ms，远低于 300 ms 刷新周期），并完成本地 `~/.local/bin/agy-quota-statusline` 与 `aq` 别名部署验收。
+- 2026-12-06 02:51：运行 `python3 -m unittest discover -s tests -v`（30/30 通过，含跨天增量记账与防 `/rewind` 扣减、旧库无 `daily_usage` 自动回退 `sessions` 聚合、`daily`/`weekly`/`monthly` 中英文及 `--json`/`--model`/`--weeks`/`--limit` 正常与异常退出码 2 验证）、`bash -n install.sh` 及本机 `aq daily/weekly/monthly --demo` 渲染验收，并完成本地 `~/.local/bin/agy-quota-statusline` 部署。
+- 2026-12-06 02:40：运行 `python3 -m unittest discover -s tests -v`（27/27 通过，含缓存命中率、烧钱绝对阈值与短时骤增预警、SQLite 节流与 `/rewind` 保护、不可写 DB 静默兜底、`status`/`sessions` 子命令筛选与异常码及 `aq` 软链安装卸载保护）、`bash -n install.sh`、中英文 `--demo` 实测及 20 次冷启动延迟压测（均值 ~91 ms，远低于 300 ms 刷新周期），并完成本地 `~/.local/bin/agy-quota-statusline` 与 `aq` 别名部署验收。
 - 2026-12-06 02:19：运行 `python3 -m unittest discover -s tests -v`（22/22 通过，含上报成本优先、目录价兜底、极小/高额分档着色与 36--140 列宽度降级测试）与 `bash -n install.sh`，抓取实机 `Google AI Pro` 载荷（`cost: null`）完成 6 档宽度真实渲染验收并部署至 `~/.local/bin/agy-quota-statusline`。
 - 2026-12-01 03:31：实测 GitHub `raw` 链接 HTTP 200，并在隔离临时 `HOME` 跑通远程 `curl | bash` 安装与 `--uninstall` 清理。
 - 2026-12-01 03:21：运行 `bash -n install.sh`、`python3 -m unittest discover -s tests -v`（9/9 通过）、`./bin/agy-quota-statusline.py --demo` 及根文档占位符与 `git diff --check` 均通过。

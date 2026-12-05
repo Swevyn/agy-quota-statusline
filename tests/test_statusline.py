@@ -795,6 +795,116 @@ class LedgerCacheBurnAndCliTests(unittest.TestCase):
         )
         self.assertEqual(res_bad.returncode, 2)
 
+    def test_daily_usage_cross_day_delta_and_rewind_safety(self):
+        # 构造两天前的本地中午时间戳，与今天中午时间戳，验证同一会话跨天只记正向增量
+        day1_ts = time.time() - 86400.0
+        day2_ts = time.time()
+        day1_str = SL._local_day_str(day1_ts)
+        day2_str = SL._local_day_str(day2_ts)
+        self.assertNotEqual(day1_str, day2_str)
+
+        p_d1 = self._make_payload("cross-1", in_tok=90_000, out_tok=10_000, cost_usd=0.60, cache_read=40_000)
+        SL.render_statusline(p_d1, now_ts=day1_ts, speed_override=(None, False))
+
+        # 第二天同一会话继续消耗到 220k / $1.40 -> 第二天只增量记录 120k / $0.80
+        p_d2 = self._make_payload("cross-1", in_tok=200_000, out_tok=20_000, cost_usd=1.40, cache_read=100_000)
+        SL.render_statusline(p_d2, now_ts=day2_ts, speed_override=(None, False))
+
+        # 第二天发生 /rewind 计数下降 -> 绝不扣减已记录日增量
+        p_rw = self._make_payload("cross-1", in_tok=70_000, out_tok=5_000, cost_usd=0.45, cache_read=20_000)
+        SL.render_statusline(p_rw, now_ts=day2_ts + 10.0, speed_override=(None, False))
+
+        drows = {r["day"]: r for r in SL.load_daily_rows()}
+        self.assertEqual(drows[day1_str]["total_tokens"], 100_000)
+        self.assertAlmostEqual(drows[day1_str]["cost_usd"], 0.60, places=3)
+        self.assertEqual(drows[day2_str]["total_tokens"], 120_000)
+        self.assertAlmostEqual(drows[day2_str]["cost_usd"], 0.80, places=3)
+
+    def test_legacy_v04_sessions_fallback_when_daily_usage_empty(self):
+        import sqlite3
+
+        db_path = Path(os.environ["AGY_STATUSLINE_DB_PATH"])
+        conn = sqlite3.connect(db_path)
+        try:
+            SL._init_ledger_schema(conn)
+            now = time.time()
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    conversation_id, agent, project, model_id, model_name, model_family,
+                    agent_state, first_seen, last_seen,
+                    input_tokens, output_tokens, cache_read_tokens, cache_create_tokens,
+                    total_tokens, cost_usd, cost_estimated, ctx_used_pct, burn_alert
+                ) VALUES ('legacy-1', 'agy', 'demo', 'claude-opus-5-5', 'Claude Opus 5.5', 'claude',
+                          'idle', ?, ?, 80000, 10000, 50000, 5000, 90000, 1.25, 1, 20.0, 0)
+                """,
+                (now - 300, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        drows = SL.load_daily_rows()
+        self.assertEqual(len(drows), 1)
+        self.assertEqual(drows[0]["model_family"], "claude")
+        self.assertEqual(drows[0]["total_tokens"], 90_000)
+
+    def test_cli_daily_weekly_monthly_reports_and_validation(self):
+        env = os.environ.copy()
+        # 1. daily --demo（中英文）与 --json
+        res_d_zh = subprocess.run(
+            [sys.executable, str(SCRIPT), "daily", "--demo", "--weeks", "8"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_d_zh.returncode, 0, msg=res_d_zh.stderr)
+        self.assertIn("每日消耗热力图", strip_ansi(res_d_zh.stdout))
+
+        res_d_en = subprocess.run(
+            [sys.executable, str(SCRIPT), "daily", "--demo", "--weeks", "12"],
+            text=True, capture_output=True, env={**env, "AGY_STATUSLINE_LANG": "en"}, timeout=5,
+        )
+        self.assertEqual(res_d_en.returncode, 0, msg=res_d_en.stderr)
+        self.assertIn("Daily Token Heatmap", strip_ansi(res_d_en.stdout))
+
+        res_d_json = subprocess.run(
+            [sys.executable, str(SCRIPT), "daily", "--demo", "--model", "claude", "--json"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_d_json.returncode, 0)
+        self.assertGreater(len(json.loads(res_d_json.stdout)["days"]), 10)
+
+        # 2. weekly / monthly --demo & --json
+        res_w = subprocess.run(
+            [sys.executable, str(SCRIPT), "weekly", "--demo", "--limit", "6", "--json"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_w.returncode, 0)
+        wdata = json.loads(res_w.stdout)
+        self.assertEqual(wdata["period"], "weekly")
+        self.assertEqual(wdata["count"], 6)
+
+        res_m = subprocess.run(
+            [sys.executable, str(SCRIPT), "monthly", "--demo", "--limit", "4"],
+            text=True, capture_output=True, env={**env, "AGY_STATUSLINE_LANG": "en"}, timeout=5,
+        )
+        self.assertEqual(res_m.returncode, 0)
+        plain_m = strip_ansi(res_m.stdout)
+        self.assertIn("Monthly Usage", plain_m)
+        self.assertIn("Model Family Breakdown", plain_m)
+
+        # 3. 非法 --weeks / --limit 参数返回 2
+        res_bad_w = subprocess.run(
+            [sys.executable, str(SCRIPT), "daily", "--weeks", "99"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_bad_w.returncode, 2)
+
+        res_bad_l = subprocess.run(
+            [sys.executable, str(SCRIPT), "weekly", "--limit", "0"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_bad_l.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
