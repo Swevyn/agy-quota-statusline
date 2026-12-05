@@ -12,6 +12,9 @@ ALIAS_NAME="aq"
 TARGET_BIN="$INSTALL_DIR/$INSTALL_NAME"
 ALIAS_BIN="$INSTALL_DIR/$ALIAS_NAME"
 SETTINGS_FILE="${AGY_SETTINGS_PATH:-$HOME/.gemini/antigravity-cli/settings.json}"
+SKILL_DIR="${AGY_STATUSLINE_SKILL_DIR:-$HOME/.gemini/config/skills/aq}"
+SKILL_FILE="$SKILL_DIR/SKILL.md"
+SKILL_MARKER="$SKILL_DIR/.agy-quota-managed"
 
 ACTION="install"
 USE_SYMLINK="false"
@@ -148,6 +151,11 @@ if [ "$ACTION" = "uninstall" ]; then
       echo "[keep]   $ALIAS_BIN -> $alias_target (not managed by agy-quota-statusline)"
     fi
   fi
+  if [ -f "$SKILL_MARKER" ]; then
+    rm -f "$SKILL_FILE" "$SKILL_MARKER"
+    rmdir "$SKILL_DIR" 2>/dev/null || true
+    echo "[remove] $SKILL_DIR (slash command /aq)"
+  fi
   if [ -f "$SETTINGS_FILE" ]; then
     update_settings "uninstall"
   fi
@@ -205,6 +213,25 @@ else
   echo "[alias]  Skipped $ALIAS_BIN (already exists and is not managed by agy-quota-statusline)"
 fi
 
+# 安装 /aq 斜杠命令 Skill（不覆盖用户自行维护的非托管 SKILL.md）
+LOCAL_SKILL="${SCRIPT_DIR:+$SCRIPT_DIR/skills/aq/SKILL.md}"
+if [ ! -e "$SKILL_FILE" ] || [ -f "$SKILL_MARKER" ]; then
+  mkdir -p "$SKILL_DIR"
+  if [ -n "$LOCAL_SKILL" ] && [ -f "$LOCAL_SKILL" ]; then
+    cp "$LOCAL_SKILL" "$SKILL_FILE"
+    touch "$SKILL_MARKER"
+    echo "[skill]  $SKILL_FILE (enables /aq in agy CLI)"
+  elif command -v curl >/dev/null 2>&1; then
+    SKILL_URL="https://raw.githubusercontent.com/${REPO}/${REF}/skills/aq/SKILL.md"
+    if curl -fsSL "$SKILL_URL" -o "$SKILL_FILE" 2>/dev/null; then
+      touch "$SKILL_MARKER"
+      echo "[skill]  $SKILL_FILE (enables /aq in agy CLI)"
+    fi
+  fi
+else
+  echo "[skill]  Skipped $SKILL_FILE (existing unmanaged skill)"
+fi
+
 update_settings "install"
 
 echo "[config] Updated $SETTINGS_FILE (statusLine.command = $DISPLAY_CMD)"
@@ -213,4 +240,5 @@ echo "[preview]"
 echo ""
 echo "Installed successfully! New agy sessions will auto-load this status line."
 echo "CLI commands: aq status | aq sessions --sort cost | aq daily | aq weekly | aq monthly"
+echo "In agy TUI:   /aq (restart agy once to discover the /aq slash command)"
 echo "If agy is already open, run: /statusline $DISPLAY_CMD"

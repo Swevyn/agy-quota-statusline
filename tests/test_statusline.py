@@ -350,13 +350,19 @@ class OutputSpeedTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self._old_dir = os.environ.get("AGY_STATUSLINE_STATE_DIR")
+        self._old_db = os.environ.get("AGY_STATUSLINE_DB_PATH")
         os.environ["AGY_STATUSLINE_STATE_DIR"] = self._td.name
+        os.environ["AGY_STATUSLINE_DB_PATH"] = "off"
 
     def tearDown(self):
         if self._old_dir is None:
             os.environ.pop("AGY_STATUSLINE_STATE_DIR", None)
         else:
             os.environ["AGY_STATUSLINE_STATE_DIR"] = self._old_dir
+        if self._old_db is None:
+            os.environ.pop("AGY_STATUSLINE_DB_PATH", None)
+        else:
+            os.environ["AGY_STATUSLINE_DB_PATH"] = self._old_db
         self._td.cleanup()
 
     def _payload(self, conv_id: str, state: str, total_out: int, width: int = 135):
@@ -441,13 +447,19 @@ class QuotaStabilityTests(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
         self._old_dir = os.environ.get("AGY_STATUSLINE_STATE_DIR")
+        self._old_db = os.environ.get("AGY_STATUSLINE_DB_PATH")
         os.environ["AGY_STATUSLINE_STATE_DIR"] = self._td.name
+        os.environ["AGY_STATUSLINE_DB_PATH"] = "off"
 
     def tearDown(self):
         if self._old_dir is None:
             os.environ.pop("AGY_STATUSLINE_STATE_DIR", None)
         else:
             os.environ["AGY_STATUSLINE_STATE_DIR"] = self._old_dir
+        if self._old_db is None:
+            os.environ.pop("AGY_STATUSLINE_DB_PATH", None)
+        else:
+            os.environ["AGY_STATUSLINE_DB_PATH"] = self._old_db
         self._td.cleanup()
 
     def test_missing_model_and_partial_quota_hold_without_jump(self):
@@ -552,10 +564,12 @@ class InstallerEndToEndTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             target_bin = home / ".local" / "bin" / "agy-quota-statusline"
             alias_bin = home / ".local" / "bin" / "aq"
+            skill_file = home / ".gemini" / "config" / "skills" / "aq" / "SKILL.md"
             self.assertTrue(target_bin.is_file())
             self.assertTrue(os.access(target_bin, os.X_OK))
             self.assertTrue(alias_bin.is_symlink())
             self.assertEqual(os.readlink(alias_bin), "agy-quota-statusline")
+            self.assertTrue(skill_file.is_file())
 
             backups = list(settings_file.parent.glob("settings.json.bak.*"))
             self.assertGreaterEqual(len(backups), 1)
@@ -581,6 +595,7 @@ class InstallerEndToEndTests(unittest.TestCase):
             self.assertFalse(target_bin.exists())
             self.assertFalse(alias_bin.exists())
             self.assertFalse(alias_bin.is_symlink())
+            self.assertFalse(skill_file.exists())
             cfg_after = json.loads(settings_file.read_text(encoding="utf-8"))
             self.assertNotIn("statusLine", cfg_after)
             self.assertEqual(cfg_after["colorScheme"], "terminal")

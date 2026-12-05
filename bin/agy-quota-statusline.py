@@ -833,6 +833,39 @@ def _init_ledger_schema(conn: Any) -> None:
         """
     )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_daily_usage_day ON daily_usage(day DESC)")
+    # 若是从 v0.4.0 平滑升级（daily_usage 为空但 sessions 已有存量记录），一次性按 last_seen 本地日期回填基线
+    has_daily = conn.execute("SELECT 1 FROM daily_usage LIMIT 1").fetchone()
+    if has_daily is None:
+        old_rows = conn.execute(
+            """
+            SELECT last_seen, model_family, input_tokens, output_tokens,
+                   cache_read_tokens, cache_create_tokens, total_tokens, cost_usd, burn_alert
+            FROM sessions WHERE last_seen > 0
+            """
+        ).fetchall()
+        for row in old_rows:
+            last_ts, fam, inp, out, cr, cc, tot, usd, alert = row
+            dk = _local_day_str(float(last_ts))
+            fk = (str(fam or "").strip().lower()) or "other"
+            conn.execute(
+                """
+                INSERT INTO daily_usage (
+                    day, model_family, input_tokens, output_tokens,
+                    cache_read_tokens, cache_create_tokens, total_tokens,
+                    cost_usd, sessions_touched, burn_alerts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(day, model_family) DO UPDATE SET
+                    input_tokens = daily_usage.input_tokens + excluded.input_tokens,
+                    output_tokens = daily_usage.output_tokens + excluded.output_tokens,
+                    cache_read_tokens = daily_usage.cache_read_tokens + excluded.cache_read_tokens,
+                    cache_create_tokens = daily_usage.cache_create_tokens + excluded.cache_create_tokens,
+                    total_tokens = daily_usage.total_tokens + excluded.total_tokens,
+                    cost_usd = ROUND(daily_usage.cost_usd + excluded.cost_usd, 6),
+                    sessions_touched = daily_usage.sessions_touched + 1,
+                    burn_alerts = daily_usage.burn_alerts + excluded.burn_alerts
+                """,
+                (dk, fk, int(inp or 0), int(out or 0), int(cr or 0), int(cc or 0), int(tot or 0), float(usd or 0.0), 1 if alert else 0),
+            )
 
 
 def _local_day_str(ts: float) -> str:
@@ -2513,6 +2546,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args:
         return _run_cli_subcommand(args)
+
+    # 在交互式终端里直接敲 `aq`（非 agy stdin 管道调用）时，直接展示 status 总览而非阻塞等 stdin
+    try:
+        if sys.stdin.isatty():
+            print(render_status_summary(load_ledger_rows(), en=is_english_mode()))
+            hint = (
+                f"\n{FG_GRAY}Tip: aq sessions --sort cost | aq daily | aq weekly | aq monthly | aq --help{RESET}"
+                if is_english_mode()
+                else f"\n{FG_GRAY}常用命令：aq sessions --sort cost | aq daily | aq weekly | aq monthly | aq --help{RESET}"
+            )
+            print(hint)
+            return 0
+    except Exception:
+        pass
 
     try:
         raw = sys.stdin.read()
