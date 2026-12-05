@@ -234,6 +234,114 @@ class StatuslineRenderTests(unittest.TestCase):
         self.assertIn("5h", demo)
         self.assertIn("周", demo)
         self.assertIn("t/s", demo)
+        self.assertIn("~$0.42", demo)
+
+
+class TokenCostTests(unittest.TestCase):
+    def test_reported_cost_precedence_and_formatting_tiers(self):
+        # 优先采用 agy 上报的 cost.total_usd，不被 token 估算覆盖
+        payload = {
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {"total_input_tokens": 500_000, "total_output_tokens": 100_000},
+            "cost": {"total_usd": 0.4213, "subagent_usd": 0.05, "estimated": False},
+        }
+        self.assertAlmostEqual(SL.estimate_consumed_cost_usd(payload), 0.4213, places=4)
+
+        # 各金额区间格式与渐进着色
+        tiny = SL.format_cost(0.0004)
+        self.assertEqual(strip_ansi(tiny), "<$0.001")
+        self.assertIn(SL.FG_GREEN, tiny)
+
+        sub_cent = SL.format_cost(0.0046)
+        self.assertEqual(strip_ansi(sub_cent), "~$0.005")
+        self.assertIn(SL.FG_GREEN, sub_cent)
+
+        normal = SL.format_cost(0.4213)
+        self.assertEqual(strip_ansi(normal), "~$0.42")
+        self.assertIn(SL.FG_GREEN, normal)
+
+        medium = SL.format_cost(3.5)
+        self.assertEqual(strip_ansi(medium), "~$3.50")
+        self.assertIn(SL.FG_BRIGHT_YELLOW, medium)
+
+        high = SL.format_cost(12.34)
+        self.assertEqual(strip_ansi(high), "~$12.34")
+        self.assertIn(SL.FG_BRIGHT_RED, high)
+
+        huge = SL.format_cost(125.44)
+        self.assertEqual(strip_ansi(huge), "~$125.4")
+        self.assertIn(SL.FG_BRIGHT_RED, huge)
+
+        # 0、负值、非有限数与 bool 均静默忽略
+        for bad in (None, 0, 0.0, -1.5, float("nan"), float("inf"), True):
+            self.assertEqual(SL.format_cost(bad), "")
+
+    def test_fallback_estimation_when_cost_absent_or_zero(self):
+        # Gemini 4 Neon: $3/M input, $15/M output -> 100k in ($0.30) + 20k out ($0.30) = $0.60
+        p_neon = {
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {"total_input_tokens": 100_000, "total_output_tokens": 20_000},
+        }
+        self.assertAlmostEqual(SL.estimate_consumed_cost_usd(p_neon), 0.60, places=4)
+
+        # cost.total_usd 为 0 或非法类型时回退 token 估算（Claude Opus: $4/M in, $20/M out）
+        p_opus = {
+            "model": {"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5"},
+            "cost": {"total_usd": 0},
+            "context_window": {"total_input_tokens": 50_000, "total_output_tokens": 10_000},
+        }
+        self.assertAlmostEqual(SL.estimate_consumed_cost_usd(p_opus), 0.40, places=4)
+
+        # 无累计字段时回退 current_usage（含缓存读/写折算，Claude Sonnet: $2/$10/$0.10）
+        p_cur = {
+            "model": {"id": "claude-sonnet-5-5"},
+            "context_window": {
+                "current_usage": {
+                    "input_tokens": 100_000,
+                    "output_tokens": 10_000,
+                    "cache_read_input_tokens": 200_000,
+                    "cache_creation_input_tokens": 40_000,
+                }
+            },
+        }
+        # 0.20 + 0.10 + 0.02 + 0.10 = 0.42
+        self.assertAlmostEqual(SL.estimate_consumed_cost_usd(p_cur), 0.42, places=4)
+
+        # 未知模型且无 cost 时不伪造金额；无 token 消耗时也不显示
+        self.assertIsNone(SL.estimate_consumed_cost_usd({
+            "model": {"id": "mystery-local-llm"},
+            "context_window": {"total_input_tokens": 50_000, "total_output_tokens": 10_000},
+        }))
+        self.assertIsNone(SL.estimate_consumed_cost_usd({
+            "model": {"id": "gemini-4-neon-high"},
+            "context_window": {"total_input_tokens": 0, "total_output_tokens": 0},
+        }))
+
+    def test_single_line_width_with_speed_and_cost(self):
+        base = {
+            "conversation_id": "conv-cost-w",
+            "agent_state": "working",
+            "cycle_mode": "auto",
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {"used_percentage": 22.0, "total_output_tokens": 1240},
+            "cost": {"total_usd": 0.85, "subagent_usd": 0.12, "estimated": False},
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.80, "reset_in_seconds": 7200},
+                "gemini-weekly": {"remaining_fraction": 0.90, "reset_in_seconds": 345600},
+            },
+        }
+        for width in (140, 115, 95, 72, 55, 36):
+            out = SL.render_statusline(
+                {**base, "terminal_width": width},
+                speed_override=(86.4, True),
+                use_quota_state=False,
+            )
+            plain = strip_ansi(out)
+            self.assertNotIn("\n", plain, msg=f"width={width} wrapped")
+            self.assertLessEqual(visible_width(out), width, msg=f"width={width} overflowed: {plain!r}")
+            if width >= 72:
+                self.assertIn("~$0.85", plain, msg=f"width={width} missing cost: {plain!r}")
+                self.assertIn("86 t/s", plain, msg=f"width={width} missing speed: {plain!r}")
 
 
 class OutputSpeedTests(unittest.TestCase):

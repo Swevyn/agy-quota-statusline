@@ -5,11 +5,11 @@
 - 5 小时滚动窗口剩余额度（进度条、百分比与重置倒计时）
 - 周剩余额度（进度条、百分比与重置倒计时）
 - 当前输出 token 速度（t/s，活跃生成时高亮实时速率，空闲保留最近一轮速率）
-- 当前 Agent 状态、模式、模型名与上下文窗口占用率
+- 当前 Agent 状态、模式、模型名、上下文窗口占用率与预计消耗 token 价值（USD）
 
 环境变量配置（均为可选）：
 - AGY_STATUSLINE_LANG=zh|en    切换标签语言（默认 zh，支持 en 显示 5h / wk）
-- AGY_STATUSLINE_DUMP=1        将脱敏后的 quota/model 字段写入 /tmp/agy-quota-debug.json
+- AGY_STATUSLINE_DUMP=1        将脱敏后的 quota/model/cost/context_window 字段写入 /tmp/agy-quota-debug.json
 - AGY_STATUSLINE_STATE_DIR=... 自定义 token 速率采样缓存目录（默认系统临时目录）
 """
 
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 import re
 import sys
@@ -25,7 +26,7 @@ import time
 import unicodedata
 from typing import Any
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -34,6 +35,7 @@ RESET = "\033[0m"
 BOLD = "\033[1m"
 DIM = "\033[2m"
 
+FG_GREEN = "\033[32m"
 FG_YELLOW = "\033[33m"
 FG_MAGENTA = "\033[35m"
 FG_CYAN = "\033[36m"
@@ -553,6 +555,118 @@ def format_context(ctx_obj: dict[str, Any] | None) -> str:
     return f"{FG_GRAY}ctx{RESET} {color}{pct:.0f}%{RESET}"
 
 
+# 当 agy 载荷未提供 cost.total_usd 时按公开 API 目录价兜底估算（USD / 1M tokens: input, output, cache_read）
+def _valid_nonneg_number(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        return None
+    return f
+
+
+def _lookup_fallback_pricing(model_obj: dict[str, Any] | None) -> tuple[float, float, float] | None:
+    if not isinstance(model_obj, dict):
+        return None
+    text = f"{model_obj.get('id', '')} {model_obj.get('display_name', '')}".lower()
+    if not text.strip():
+        return None
+
+    if "gemini" in text:
+        if "carbon" in text or "argon" in text:
+            return (4.0, 20.0, 0.20)
+        if "neon" in text:
+            return (3.0, 15.0, 0.15)
+        if "hydrogen" in text:
+            return (1.5, 7.5, 0.075)
+        if "flash-lite" in text or "flash_lite" in text or "flash lite" in text:
+            return (0.30, 2.50, 0.03)
+        if "flash" in text:
+            return (1.50, 7.50, 0.15)
+        return (3.0, 15.0, 0.15)
+
+    if "claude" in text or "anthropic" in text:
+        if "opus" in text:
+            return (4.0, 20.0, 0.20)
+        if "haiku" in text:
+            return (0.10, 0.50, 0.01)
+        return (2.0, 10.0, 0.10)
+
+    if "gpt" in text or "openai" in text or "oss" in text:
+        return (2.0, 10.0, 0.10)
+
+    return None
+
+
+def estimate_consumed_cost_usd(payload: dict[str, Any]) -> float | None:
+    """提取或估算当前会话累计消耗 token 的参考价值（USD）。
+
+    优先使用 agy 推送的 cost.total_usd（已含子代理与缓存折算）；
+    缺失或为 0 但存在已消耗 token 时，按模型目录价做参考估算。
+    """
+    cost_obj = payload.get("cost")
+    if isinstance(cost_obj, dict):
+        reported = _valid_nonneg_number(cost_obj.get("total_usd"))
+        if reported is not None and reported > 0.0:
+            return reported
+
+    ctx_obj = payload.get("context_window") if isinstance(payload.get("context_window"), dict) else None
+    model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else None
+    if not ctx_obj:
+        return None
+
+    pricing = _lookup_fallback_pricing(model_obj)
+    if pricing is None:
+        return None
+    in_price, out_price, cache_read_price = pricing
+
+    total_in = _valid_nonneg_number(ctx_obj.get("total_input_tokens"))
+    total_out = _valid_nonneg_number(ctx_obj.get("total_output_tokens"))
+    if total_in is not None or total_out is not None:
+        in_tok = total_in or 0.0
+        out_tok = total_out or 0.0
+        usd = (in_tok * in_price + out_tok * out_price) / 1_000_000.0
+        return usd if usd > 0.0 else None
+
+    cur_usage = ctx_obj.get("current_usage")
+    if isinstance(cur_usage, dict):
+        in_tok = _valid_nonneg_number(cur_usage.get("input_tokens")) or 0.0
+        out_tok = _valid_nonneg_number(cur_usage.get("output_tokens")) or 0.0
+        cache_read = _valid_nonneg_number(cur_usage.get("cache_read_input_tokens")) or 0.0
+        cache_create = _valid_nonneg_number(cur_usage.get("cache_creation_input_tokens")) or 0.0
+        usd = (
+            in_tok * in_price
+            + out_tok * out_price
+            + cache_read * cache_read_price
+            + cache_create * in_price * 1.25
+        ) / 1_000_000.0
+        return usd if usd > 0.0 else None
+
+    return None
+
+
+def format_cost(usd: float | None) -> str:
+    """将预计消耗 token 价值格式化为紧凑美元段落（按消耗档位渐进着色）。"""
+    if usd is None or isinstance(usd, bool) or not math.isfinite(usd) or usd <= 0.0:
+        return ""
+    if usd >= 100.0:
+        text = f"~${usd:.1f}"
+    elif usd >= 0.01:
+        text = f"~${usd:.2f}"
+    elif usd >= 0.001:
+        text = f"~${usd:.3f}"
+    else:
+        text = "<$0.001"
+
+    if usd >= 10.0:
+        color = FG_BRIGHT_RED
+    elif usd >= 2.0:
+        color = FG_BRIGHT_YELLOW
+    else:
+        color = FG_GREEN
+    return f"{color}{text}{RESET}"
+
+
 def visible_width(text: str) -> int:
     """计算剥离 ANSI 颜色码后的终端显示宽度（全角／中文按 2 列计算）。"""
     plain = ANSI_RE.sub("", text)
@@ -566,7 +680,7 @@ def visible_width(text: str) -> int:
 
 
 def maybe_dump_debug(payload: dict[str, Any]) -> None:
-    """仅在显式开启调试开关时导出脱敏后的 quota/model 结构，不含邮箱与路径。"""
+    """仅在显式开启调试开关时导出脱敏后的 quota/model/cost/context_window 结构，不含邮箱与路径。"""
     debug_flag = os.environ.get("AGY_STATUSLINE_DUMP") == "1" or os.path.exists(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), ".agy-quota-debug")
     )
@@ -577,6 +691,8 @@ def maybe_dump_debug(payload: dict[str, Any]) -> None:
             "model": payload.get("model"),
             "plan_tier": payload.get("plan_tier"),
             "quota": payload.get("quota"),
+            "cost": payload.get("cost"),
+            "context_window": payload.get("context_window"),
         }
         with open("/tmp/agy-quota-debug.json", "w", encoding="utf-8") as f:
             json.dump(sanitized, f, ensure_ascii=False, indent=2)
@@ -594,12 +710,14 @@ def build_single_line(
     model_obj: dict[str, Any] | None,
     ctx_obj: dict[str, Any] | None,
     speed_str: str,
+    cost_str: str,
     bar_w: int,
     show_reset: bool,
     include_model: bool,
     compact_model: bool,
     include_meta: bool,
     include_speed: bool,
+    include_cost: bool,
     en: bool,
 ) -> str:
     sep = f" {FG_GRAY}·{RESET} "
@@ -622,15 +740,18 @@ def build_single_line(
             else f"{FG_GRAY}5h -- · {wk_label} --{RESET}"
         )
 
+    spd = speed_str if include_speed else ""
+    cst = cost_str if include_cost else ""
+
     if not include_meta:
-        if include_speed and speed_str:
-            return f"{state_icon} {quota_str}{pipe}{speed_str}"
+        tail_parts = [p for p in (spd, cst) if p]
+        if tail_parts:
+            return f"{state_icon} {quota_str}{pipe}{sep.join(tail_parts)}"
         return f"{state_icon} {quota_str}"
 
     model_str = format_model(model_obj, compact=compact_model) if include_model else ""
     ctx_str = format_context(ctx_obj)
-    spd = speed_str if include_speed else ""
-    meta_parts = [p for p in (spd, mode_str, model_str, ctx_str) if p]
+    meta_parts = [p for p in (spd, mode_str, model_str, ctx_str, cst) if p]
     meta_str = sep.join(meta_parts)
 
     if meta_str:
@@ -811,6 +932,7 @@ def render_statusline(
     else:
         rate, is_live = compute_output_speed(payload, now_ts=ts)
     speed_str = format_speed(rate, is_live)
+    cost_str = format_cost(estimate_consumed_cost_usd(payload))
 
     if use_quota_state:
         five_h, weekly, others = stabilize_quota_selection(payload, quota_obj, model_obj, now, ts)
@@ -818,20 +940,22 @@ def render_statusline(
         five_h, weekly, others = select_quota_buckets(quota_obj, model_obj, now)
     has_any_quota = five_h is not None or weekly is not None or bool(others)
 
-    # 严格单行：按终端实时宽度从完整到精简依次降级，优先保留 5h / 周额度与实时速度
-    # (bar_w, show_reset, include_model, compact_model, include_meta, include_speed)
+    # 严格单行：按终端实时宽度从完整到精简依次降级，优先保留 5h / 周额度、实时速度与预计价值
+    # (bar_w, show_reset, include_model, compact_model, include_meta, include_speed, include_cost)
     tiers = (
-        (8, True, True, False, True, True),
-        (6, True, True, True, True, True),
-        (0, True, True, True, True, True),
-        (0, True, False, True, True, True),
-        (0, True, False, True, False, True),
-        (0, True, False, True, False, False),
-        (0, False, False, True, False, False),
+        (8, True, True, False, True, True, True),
+        (6, True, True, True, True, True, True),
+        (0, True, True, True, True, True, True),
+        (0, True, False, True, True, True, True),
+        (0, True, False, True, False, True, True),
+        (0, True, False, True, False, True, False),
+        (0, True, False, True, False, False, True),
+        (0, True, False, True, False, False, False),
+        (0, False, False, True, False, False, False),
     )
 
     last_line = ""
-    for bar_w, show_reset, include_model, compact_model, include_meta, include_speed in tiers:
+    for bar_w, show_reset, include_model, compact_model, include_meta, include_speed, include_cost in tiers:
         line = build_single_line(
             state_icon=state_icon,
             five_h=five_h,
@@ -842,12 +966,14 @@ def render_statusline(
             model_obj=model_obj,
             ctx_obj=ctx_obj,
             speed_str=speed_str,
+            cost_str=cost_str,
             bar_w=bar_w,
             show_reset=show_reset,
             include_model=include_model,
             compact_model=compact_model,
             include_meta=include_meta,
             include_speed=include_speed,
+            include_cost=include_cost,
             en=en,
         )
         last_line = line
@@ -862,7 +988,12 @@ def demo_payload() -> dict[str, Any]:
         "agent_state": "working",
         "cycle_mode": "auto",
         "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
-        "context_window": {"used_percentage": 18.4, "total_output_tokens": 1240},
+        "context_window": {
+            "used_percentage": 18.4,
+            "total_input_tokens": 88244,
+            "total_output_tokens": 1240,
+        },
+        "cost": {"total_usd": 0.4213, "subagent_usd": 0.0, "estimated": False},
         "terminal_width": 130,
         "quota": {
             "gemini-5h": {"remaining_fraction": 0.78, "reset_in_seconds": 9900},

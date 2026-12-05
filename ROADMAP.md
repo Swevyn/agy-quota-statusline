@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已完成双色精工细轨进度条重设计与额度防抖／防串桶修复，并推送至 `Swevyn/agy-quota-statusline`。
+已完成会话累计消耗 token 预计价值展示（v0.3.0）与本地部署验收，等待确认是否提交并推送至 `Swevyn/agy-quota-statusline`。
 
 ## 进行中
 
@@ -20,6 +20,7 @@
 
 ## 最近完成
 
+- 2026-12-06 02:18：新增预计消耗 token 价值显示（v0.3.0）：优先读取 `agy` 上报的 `cost.total_usd`，在订阅套餐返回 `cost: null` 时自动按模型公开 API 目录价与 `context_window` token 数兜底估算，支持渐进色与多档窄屏单行降级
 - 2026-12-01 16:21：重设计进度条为双色半格细轨（`━` / `╸` + 暗灰 `─`），并修复外家族桶泄漏、瞬时缺模型跨家族回退及同窗口短时回弹抖动问题
 - 2026-12-01 15:44：将 GitHub 仓库路径与安装文档同步更新为 `Swevyn/agy-quota-statusline`
 - 2026-12-01 14:08：修复第三方模型配额桶匹配缺陷，`bucket_matches_family` 新增 `3p*` 前缀识别，`select_quota_buckets` 在未命中当前家族时排除明确属于其他家族的桶，避免使用 Claude 时误显示 Gemini 额度
@@ -29,6 +30,6 @@
 
 ## 最近验证
 
-- 2026-12-01 16:21：运行 `python3 -m unittest discover -s tests -v`（19/19 通过，含双色细轨进度条、仅外家族桶拦截、缺模型保家族、15s 宽限保活及同窗口防抖／重置切换 4 项新增测试），通过 `./install.sh --stack` 重装并完成实机状态文件与终端渲染图验收。
+- 2026-12-06 02:19：运行 `python3 -m unittest discover -s tests -v`（22/22 通过，含上报成本优先、目录价兜底、极小/高额分档着色与 36--140 列宽度降级测试）与 `bash -n install.sh`，抓取实机 `Google AI Pro` 载荷（`cost: null`）完成 6 档宽度真实渲染验收并部署至 `~/.local/bin/agy-quota-statusline`。
 - 2026-12-01 03:31：实测 GitHub `raw` 链接 HTTP 200，并在隔离临时 `HOME` 跑通远程 `curl | bash` 安装与 `--uninstall` 清理。
 - 2026-12-01 03:21：运行 `bash -n install.sh`、`python3 -m unittest discover -s tests -v`（9/9 通过）、`./bin/agy-quota-statusline.py --demo` 及根文档占位符与 `git diff --check` 均通过。
