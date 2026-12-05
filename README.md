@@ -1,9 +1,9 @@
 # agy-quota-statusline
 
-零依赖的 **Antigravity CLI（`agy`）单行实时配额与输出速率状态栏插件** -- 在命令行底部同一行实时显示 **5h 滚动窗口剩余额度**、**周剩余额度**、**当前输出 token 速度（`t/s`）**、**预计消耗 token 价值（`~$`）**、重置倒计时、当前模型与上下文占用率，支持一键安装与每次启动自动带入。
+零依赖的 **Antigravity CLI（`agy`）单行实时配额状态栏与本地消耗账本插件** -- 在命令行底部同一行实时显示 **5h 滚动窗口剩余额度**、**周剩余额度**、**当前输出 token 速度（`t/s`）**、**缓存命中率（`cache %`）**、**预计消耗 token 价值（`~$` 及异常烧钱红警）**、重置倒计时、当前模型与上下文占用率，并内置轻量本地 SQLite 会话账本与 `aq status`／`aq sessions` 查询命令。
 
 ```text
-⚙ 5h ━━━━━━── 78% (2h45m) · 周 ━━━━━━━╸ 92% (6d) │ ⚡85 t/s · auto · Gemini 4 Neon (High) · ctx 18% · ~$0.42
+⚙ 5h ━━━━━━── 78% (2h45m) · 周 ━━━━━━━╸ 92% (6d) │ ⚡85 t/s · auto · Gemini 4 Neon (High) · ctx 18% · cache 73% · ~$0.42
 ```
 
 ## 核心功能
@@ -11,10 +11,10 @@
 - **严格单行自适应**：按 `terminal_width` 与东亚字符显示宽度动态精简，从 140 列宽屏到 36 列窄屏始终保持同一行展示，绝不折行溢出。
 - **双窗口实时配额**：同时展示 5h 窗口与周剩余额度、精细 Unicode 进度条、重置倒计时，按剩余比例自动切换绿（>50%）／黄（20%--50%）／红（≤20%）提示色。
 - **实时输出 token 速度**：基于 `context_window.total_output_tokens` 跨次采样计算生成速率，流式输出时采用 EMA 平滑并亮青高亮（`⚡85 t/s`），空闲后保留展示上一轮速率（`85 t/s`），并兼容批量上报与 `/rewind` 计数重置。
-- **预计消耗 token 价值**：优先读取 `agy` 推送的 `cost.total_usd`（含子代理与缓存折算）；当订阅套餐未返回 `cost` 时，自动按当前模型公开 API 目录价结合累计 `input/output` token 估算参考价值（`~$0.42`），并按消耗档位渐进着色（绿 `<$2`／黄 `$2--$10`／红 `≥$10`）。
+- **缓存命中率与预计消耗价值（含烧钱红警）**：宽屏展示 Prompt Cache 命中率（`cache 73%`）；优先读取 `agy` 推送的 `cost.total_usd`，订阅套餐未返回 `cost` 时自动按模型公开目录价估算（`~$0.42`）；当单会话超阈值（默认 `$5`）或 2 分钟内短时骤增（≥150k token 或 ≥`$1.50`）时触发亮红 `[!]` 异常烧钱预警。
+- **本地 SQLite 会话账本与独立子命令**：利用 Python 标准库 `sqlite3` 按节流周期静默记录各会话消耗（仅保存末级项目名，绝不存绝对路径，兼容 `/rewind` 不缩水），随时用 `aq status` 与 `aq sessions --sort cost` 排查最烧钱对话。
 - **多模型家族自动跟随**：根据当前活跃模型（Gemini／Claude／GPT 等）自动筛选对应配额桶，并按桶名关键字与 `reset_in_seconds` 双重推断周期。
-- **原生主题融合**：仅使用标准 ANSI 16 色，自动跟随你的 iTerm2 / Ghostty / Terminal 配色方案（如 Catppuccin Mocha、Tokyo Night 等）。
-- **零外部依赖与高容错**：纯 Python 3 标准库实现，单次执行约 40 ms，异常或空 JSON 输入下零崩溃兜底，不会触发 `agy` 30 次失败自动禁用。
+- **原生主题融合与高容错**：仅使用标准 ANSI 16 色与 Python 3 标准库，无第三方依赖，异常或数据库不可写时静默兜底零崩溃，不会触发 `agy` 30 次失败自动禁用。
 
 ## 快速开始
 
@@ -55,14 +55,17 @@ cd agy-quota-statusline
 
 ## 使用说明
 
-离线预览效果与查看版本：
+离线预览效果、查看本地账本与版本（安装器自动创建短别名 `aq`，若同名非托管文件已存在则跳过保护）：
 
 ```bash
-~/.local/bin/agy-quota-statusline --demo
-~/.local/bin/agy-quota-statusline --version
+aq --demo
+aq --version
+aq status                  # 近 24h / 7d / 历史累计消耗总览
+aq sessions --sort cost    # 按估算费用排行（支持 tokens|cache|time、--today、--week、--model、--json）
+aq sessions --demo         # 离线示例预览
 ```
 
-一键无痕卸载（自动删除脚本并清理 `settings.json` 中由本插件写入的 `statusLine`，不会误删其他自定义状态栏）：
+一键无痕卸载（自动删除脚本与托管的 `aq` 软链，并清理 `settings.json` 中由本插件写入的 `statusLine`，不会误删其他自定义状态栏）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Swevyn/agy-quota-statusline/main/install.sh | bash -s -- --uninstall
@@ -76,7 +79,9 @@ curl -fsSL https://raw.githubusercontent.com/Swevyn/agy-quota-statusline/main/in
 
 ## 配置说明
 
-- `AGY_STATUSLINE_LANG`：可选，设为 `en` 切换英文短标签（`5h` / `wk`），默认 `zh`（`5h` / `周`）。
+- `AGY_STATUSLINE_LANG`：可选，设为 `en` 切换英文标签与报表（`5h` / `wk`），默认 `zh`。
+- `AGY_STATUSLINE_DB_PATH`：可选，自定义本地 SQLite 会话账本路径（默认 `~/.local/share/agy-quota-statusline/usage.db`，设为 `off` 禁用落盘）。
+- `AGY_STATUSLINE_BURN_ALERT_USD`：可选，单会话烧钱红警阈值（USD，默认 `5.0`）。
 - `AGY_STATUSLINE_DUMP`：可选，设为 `1`（或在脚本目录创建 `.agy-quota-debug` 空文件）可将脱敏后的 `quota`、`model`、`cost` 与 `context_window` 结构写入 `/tmp/agy-quota-debug.json`，用于排查新模型配额桶命名与消耗估算；不包含邮箱与本地路径。
 - `AGY_STATUSLINE_STATE_DIR`：可选，自定义输出 token 速度采样状态缓存目录（默认使用系统临时目录）。
 - `AGY_STATUSLINE_INSTALL_DIR`：可选，覆盖安装目录（默认 `~/.local/bin`）。

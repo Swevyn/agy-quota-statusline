@@ -8,7 +8,9 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import unicodedata
 
@@ -545,12 +547,15 @@ class InstallerEndToEndTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. 本地安装并验证保留原有字段与自动备份
+            # 1. 本地安装并验证保留原有字段、aq 短别名创建与自动备份
             res = self.run_installer(home)
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             target_bin = home / ".local" / "bin" / "agy-quota-statusline"
+            alias_bin = home / ".local" / "bin" / "aq"
             self.assertTrue(target_bin.is_file())
             self.assertTrue(os.access(target_bin, os.X_OK))
+            self.assertTrue(alias_bin.is_symlink())
+            self.assertEqual(os.readlink(alias_bin), "agy-quota-statusline")
 
             backups = list(settings_file.parent.glob("settings.json.bak.*"))
             self.assertGreaterEqual(len(backups), 1)
@@ -570,10 +575,12 @@ class InstallerEndToEndTests(unittest.TestCase):
             cfg_stack = json.loads(settings_file.read_text(encoding="utf-8"))
             self.assertTrue(cfg_stack["statusLine"]["stack_with_default"])
 
-            # 3. 卸载后脚本删除且 statusLine 干净移除，原有配置完好
+            # 3. 卸载后脚本与 aq 软链删除且 statusLine 干净移除，原有配置完好
             res_un = self.run_installer(home, ["--uninstall"])
             self.assertEqual(res_un.returncode, 0, msg=res_un.stderr)
             self.assertFalse(target_bin.exists())
+            self.assertFalse(alias_bin.exists())
+            self.assertFalse(alias_bin.is_symlink())
             cfg_after = json.loads(settings_file.read_text(encoding="utf-8"))
             self.assertNotIn("statusLine", cfg_after)
             self.assertEqual(cfg_after["colorScheme"], "terminal")
@@ -586,10 +593,207 @@ class InstallerEndToEndTests(unittest.TestCase):
             foreign = {"type": "command", "command": "~/.local/bin/my-other-bar", "enabled": True}
             settings_file.write_text(json.dumps({"statusLine": foreign}), encoding="utf-8")
 
+            # 同时预置用户自有同名 aq 可执行文件，验证安装不覆盖、卸载不误删
+            bin_dir = home / ".local" / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            foreign_aq = bin_dir / "aq"
+            foreign_aq.write_text("#!/bin/sh\necho foreign-aq\n", encoding="utf-8")
+
+            res_in = self.run_installer(home)
+            self.assertEqual(res_in.returncode, 0, msg=res_in.stderr)
+            self.assertFalse(foreign_aq.is_symlink())
+            self.assertIn("foreign-aq", foreign_aq.read_text(encoding="utf-8"))
+
+            settings_file.write_text(json.dumps({"statusLine": foreign}), encoding="utf-8")
             res = self.run_installer(home, ["--uninstall"])
             self.assertEqual(res.returncode, 0, msg=res.stderr)
             cfg = json.loads(settings_file.read_text(encoding="utf-8"))
             self.assertEqual(cfg["statusLine"], foreign)
+            self.assertTrue(foreign_aq.exists())
+            self.assertIn("foreign-aq", foreign_aq.read_text(encoding="utf-8"))
+
+
+class LedgerCacheBurnAndCliTests(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self._env_backup = {
+            k: os.environ.get(k)
+            for k in (
+                "AGY_STATUSLINE_STATE_DIR",
+                "AGY_STATUSLINE_DB_PATH",
+                "AGY_STATUSLINE_BURN_ALERT_USD",
+                "AGY_STATUSLINE_LANG",
+            )
+        }
+        os.environ["AGY_STATUSLINE_STATE_DIR"] = self._td.name
+        os.environ["AGY_STATUSLINE_DB_PATH"] = str(Path(self._td.name) / "usage.db")
+        os.environ.pop("AGY_STATUSLINE_BURN_ALERT_USD", None)
+        os.environ.pop("AGY_STATUSLINE_LANG", None)
+
+    def tearDown(self):
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._td.cleanup()
+
+    def _make_payload(
+        self,
+        conv_id: str,
+        in_tok: int,
+        out_tok: int,
+        cost_usd: float,
+        cache_read: int = 0,
+        cache_create: int = 0,
+        model_id: str = "gemini-4-neon-high",
+        model_name: str = "Gemini 4 Neon (High)",
+        cwd: str = "/Users/demo/secret/mobile-android",
+        width: int = 145,
+    ):
+        return {
+            "conversation_id": conv_id,
+            "agent_state": "working",
+            "cycle_mode": "auto",
+            "cwd": cwd,
+            "model": {"id": model_id, "display_name": model_name},
+            "context_window": {
+                "used_percentage": 35.0,
+                "total_input_tokens": in_tok,
+                "total_output_tokens": out_tok,
+                "current_usage": {
+                    "input_tokens": max(0, in_tok - cache_read - cache_create),
+                    "output_tokens": out_tok,
+                    "cache_read_input_tokens": cache_read,
+                    "cache_creation_input_tokens": cache_create,
+                },
+            },
+            "cost": {"total_usd": cost_usd, "estimated": False},
+            "terminal_width": width,
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.78, "reset_in_seconds": 9900},
+                "gemini-weekly": {"remaining_fraction": 0.92, "reset_in_seconds": 518400},
+            },
+        }
+
+    def test_cache_hit_ratio_wide_display_and_narrow_degradation(self):
+        p = self._make_payload("cache-1", in_tok=100_000, out_tok=2_000, cost_usd=0.42, cache_read=72_000)
+        hit, cr, cc = SL.extract_cache_metrics(p["context_window"])
+        self.assertAlmostEqual(hit, 72.0, places=1)
+        self.assertEqual(cr, 72_000)
+        self.assertEqual(cc, 0)
+
+        out_wide = SL.render_statusline(p, now_ts=1000.0, speed_override=(80.0, True), use_quota_state=False)
+        self.assertIn("cache 72%", strip_ansi(out_wide))
+        self.assertLessEqual(visible_width(out_wide), 145)
+
+        for width in (95, 72, 55, 36):
+            p_narrow = {**p, "terminal_width": width}
+            out = SL.render_statusline(p_narrow, now_ts=1000.0, speed_override=(80.0, True), use_quota_state=False)
+            self.assertNotIn("\n", out)
+            self.assertLessEqual(visible_width(out), width)
+
+    def test_burn_spike_absolute_threshold_and_short_window_surge(self):
+        p_high = self._make_payload("burn-abs", in_tok=120_000, out_tok=10_000, cost_usd=6.20)
+        out_abs = SL.render_statusline(p_high, now_ts=2000.0, speed_override=(50.0, True))
+        self.assertIn("[!] ~$6.20", strip_ansi(out_abs))
+        self.assertIn(SL.FG_BRIGHT_RED, out_abs)
+
+        p_base = self._make_payload("burn-surge", in_tok=20_000, out_tok=1_000, cost_usd=0.15)
+        out1 = SL.render_statusline(p_base, now_ts=3000.0, speed_override=(40.0, True))
+        self.assertNotIn("[!]", strip_ansi(out1))
+
+        p_surge = self._make_payload("burn-surge", in_tok=195_000, out_tok=8_000, cost_usd=1.85)
+        out2 = SL.render_statusline(p_surge, now_ts=3030.0, speed_override=(95.0, True))
+        self.assertIn("[!] ~$1.85", strip_ansi(out2))
+
+    def test_sqlite_ledger_persistence_throttle_rewind_and_privacy(self):
+        p1 = self._make_payload("sess-a", in_tok=80_000, out_tok=5_000, cost_usd=0.55, cache_read=50_000)
+        SL.render_statusline(p1, now_ts=5000.0, speed_override=(None, False))
+
+        # 1 秒后（小于 3 秒节流窗口）跳过写盘
+        p2 = self._make_payload("sess-a", in_tok=90_000, out_tok=6_000, cost_usd=0.62, cache_read=55_000)
+        SL.render_statusline(p2, now_ts=5001.0, speed_override=(None, False))
+        rows_mid = SL.load_ledger_rows()
+        self.assertEqual(len(rows_mid), 1)
+        self.assertEqual(rows_mid[0]["total_tokens"], 85_000)
+
+        # 5 秒后更新入库
+        p3 = self._make_payload("sess-a", in_tok=120_000, out_tok=10_000, cost_usd=1.10, cache_read=80_000)
+        SL.render_statusline(p3, now_ts=5005.0, speed_override=(None, False))
+        rows_upd = SL.load_ledger_rows()
+        self.assertEqual(rows_upd[0]["total_tokens"], 130_000)
+        self.assertAlmostEqual(rows_upd[0]["cost_usd"], 1.10, places=3)
+        self.assertEqual(rows_upd[0]["project"], "mobile-android")
+        self.assertNotIn("/Users/demo", rows_upd[0]["project"])
+
+        # /rewind 回滚后账本保留真实已烧峰值不缩水
+        p_rw = self._make_payload("sess-a", in_tok=40_000, out_tok=2_000, cost_usd=0.30, cache_read=10_000)
+        SL.render_statusline(p_rw, now_ts=5015.0, speed_override=(None, False))
+        rows_after_rw = SL.load_ledger_rows()
+        self.assertEqual(rows_after_rw[0]["total_tokens"], 130_000)
+        self.assertAlmostEqual(rows_after_rw[0]["cost_usd"], 1.10, places=3)
+
+    def test_unwritable_db_path_never_breaks_statusline(self):
+        blocker = Path(self._td.name) / "not-a-dir"
+        blocker.write_text("x", encoding="utf-8")
+        os.environ["AGY_STATUSLINE_DB_PATH"] = str(blocker / "usage.db")
+        p = self._make_payload("sess-err", in_tok=50_000, out_tok=3_000, cost_usd=0.40)
+        out = SL.render_statusline(p, now_ts=6000.0, speed_override=(None, False))
+        self.assertIn("78%", strip_ansi(out))
+        self.assertNotIn("\n", out)
+
+    def test_cli_status_and_sessions_subcommands_filters_and_errors(self):
+        now = time.time()
+        p_cheap = self._make_payload(
+            "cli-cheap", in_tok=30_000, out_tok=2_000, cost_usd=0.25, cache_read=24_000,
+            model_id="gemini-4-neon-high", model_name="Gemini 4 Neon (High)", cwd="/work/alpha",
+        )
+        p_exp = self._make_payload(
+            "cli-exp", in_tok=300_000, out_tok=40_000, cost_usd=6.40, cache_read=90_000,
+            model_id="claude-opus-5-5", model_name="Claude Opus 5.5", cwd="/work/beta",
+        )
+        SL.render_statusline(p_cheap, now_ts=now - 120, speed_override=(None, False))
+        SL.render_statusline(p_exp, now_ts=now - 60, speed_override=(None, False))
+
+        env = os.environ.copy()
+        res_cost = subprocess.run(
+            [sys.executable, str(SCRIPT), "sessions", "--sort", "cost", "--json"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_cost.returncode, 0, msg=res_cost.stderr)
+        data = json.loads(res_cost.stdout)
+        self.assertEqual(data["count"], 2)
+        self.assertEqual(data["sessions"][0]["conversation_id"], "cli-exp")
+
+        res_mod = subprocess.run(
+            [sys.executable, str(SCRIPT), "sessions", "--model", "gemini", "--sort", "cache", "--json"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_mod.returncode, 0)
+        self.assertEqual(json.loads(res_mod.stdout)["count"], 1)
+
+        res_st = subprocess.run(
+            [sys.executable, str(SCRIPT), "status", "--json"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_st.returncode, 0)
+        st = json.loads(res_st.stdout)
+        self.assertEqual(st["total_sessions"], 2)
+        self.assertEqual(st["burn_alert_sessions"], 1)
+
+        res_demo_en = subprocess.run(
+            [sys.executable, str(SCRIPT), "sessions", "--demo", "--sort", "cost"],
+            text=True, capture_output=True, env={**env, "AGY_STATUSLINE_LANG": "en"}, timeout=5,
+        )
+        self.assertEqual(res_demo_en.returncode, 0)
+        self.assertIn("mobile-android", strip_ansi(res_demo_en.stdout))
+
+        res_bad = subprocess.run(
+            [sys.executable, str(SCRIPT), "sessions", "--sort", "invalid_key"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_bad.returncode, 2)
 
 
 if __name__ == "__main__":

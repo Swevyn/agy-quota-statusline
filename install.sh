@@ -8,7 +8,9 @@ REPO="${AGY_STATUSLINE_REPO:-Swevyn/agy-quota-statusline}"
 REF="${AGY_STATUSLINE_REF:-main}"
 INSTALL_DIR="${AGY_STATUSLINE_INSTALL_DIR:-$HOME/.local/bin}"
 INSTALL_NAME="agy-quota-statusline"
+ALIAS_NAME="aq"
 TARGET_BIN="$INSTALL_DIR/$INSTALL_NAME"
+ALIAS_BIN="$INSTALL_DIR/$ALIAS_NAME"
 SETTINGS_FILE="${AGY_SETTINGS_PATH:-$HOME/.gemini/antigravity-cli/settings.json}"
 
 ACTION="install"
@@ -137,6 +139,15 @@ if [ "$ACTION" = "uninstall" ]; then
   else
     echo "[remove] $TARGET_BIN not found (already removed)"
   fi
+  if [ -L "$ALIAS_BIN" ]; then
+    alias_target="$(readlink "$ALIAS_BIN" 2>/dev/null || true)"
+    if [ "$alias_target" = "$INSTALL_NAME" ] || [ "$alias_target" = "$TARGET_BIN" ]; then
+      rm -f "$ALIAS_BIN"
+      echo "[remove] $ALIAS_BIN"
+    else
+      echo "[keep]   $ALIAS_BIN -> $alias_target (not managed by agy-quota-statusline)"
+    fi
+  fi
   if [ -f "$SETTINGS_FILE" ]; then
     update_settings "uninstall"
   fi
@@ -178,6 +189,22 @@ else
   echo "[install] $TARGET_BIN"
 fi
 
+# 安全创建短别名软链 aq（绝不覆盖用户已有的非托管 aq 可执行文件）
+if [ ! -e "$ALIAS_BIN" ] && [ ! -L "$ALIAS_BIN" ]; then
+  ln -s "$INSTALL_NAME" "$ALIAS_BIN"
+  echo "[alias]  $ALIAS_BIN -> $INSTALL_NAME"
+elif [ -L "$ALIAS_BIN" ]; then
+  alias_target="$(readlink "$ALIAS_BIN" 2>/dev/null || true)"
+  if [ "$alias_target" = "$INSTALL_NAME" ] || [ "$alias_target" = "$TARGET_BIN" ]; then
+    ln -sf "$INSTALL_NAME" "$ALIAS_BIN"
+    echo "[alias]  $ALIAS_BIN -> $INSTALL_NAME"
+  else
+    echo "[alias]  Skipped $ALIAS_BIN (existing symlink -> $alias_target)"
+  fi
+else
+  echo "[alias]  Skipped $ALIAS_BIN (already exists and is not managed by agy-quota-statusline)"
+fi
+
 update_settings "install"
 
 echo "[config] Updated $SETTINGS_FILE (statusLine.command = $DISPLAY_CMD)"
@@ -185,4 +212,5 @@ echo "[preview]"
 "$TARGET_BIN" --demo
 echo ""
 echo "Installed successfully! New agy sessions will auto-load this status line."
+echo "CLI commands: aq status | aq sessions --sort cost"
 echo "If agy is already open, run: /statusline $DISPLAY_CMD"

@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""Antigravity CLI (agy) 实时配额单行状态栏插件。
+"""Antigravity CLI (agy) 实时配额单行状态栏与本地消耗账本插件。
 
-读取 agy 传入 stdin 的会话状态 JSON，在同一行实时展示：
+无参（stdin 管道模式）读取 agy 传入的会话状态 JSON，在同一行实时展示：
 - 5 小时滚动窗口剩余额度（进度条、百分比与重置倒计时）
 - 周剩余额度（进度条、百分比与重置倒计时）
 - 当前输出 token 速度（t/s，活跃生成时高亮实时速率，空闲保留最近一轮速率）
-- 当前 Agent 状态、模式、模型名、上下文窗口占用率与预计消耗 token 价值（USD）
+- 当前 Agent 状态、模式、模型名、上下文窗口占用率、缓存命中率与预计消耗价值（USD，支持烧钱预警）
+- 节流增量写入本地 SQLite 会话账本（零第三方依赖，不拖慢 300ms 刷新周期）
+
+独立 CLI 子命令（亦可通过短别名 aq 调用）：
+- status   [--demo] [--json]
+- sessions [--sort cost|tokens|cache|time] [--limit N] [--today|--week] [--model STR] [--demo] [--json]
+- --demo / --version / --help
 
 环境变量配置（均为可选）：
-- AGY_STATUSLINE_LANG=zh|en    切换标签语言（默认 zh，支持 en 显示 5h / wk）
-- AGY_STATUSLINE_DUMP=1        将脱敏后的 quota/model/cost/context_window 字段写入 /tmp/agy-quota-debug.json
-- AGY_STATUSLINE_STATE_DIR=... 自定义 token 速率采样缓存目录（默认系统临时目录）
+- AGY_STATUSLINE_LANG=zh|en         切换标签语言（默认 zh，支持 en）
+- AGY_STATUSLINE_DB_PATH=...        自定义 SQLite 账本路径（默认 ~/.local/share/agy-quota-statusline/usage.db，设为 off 禁用）
+- AGY_STATUSLINE_BURN_ALERT_USD=5   单会话烧钱红警阈值（USD，默认 5.0）
+- AGY_STATUSLINE_DUMP=1             将脱敏后的 quota/model/cost/context_window 字段写入 /tmp/agy-quota-debug.json
+- AGY_STATUSLINE_STATE_DIR=...      自定义 token 速率与防抖采样缓存目录（默认系统临时目录）
 """
 
 from __future__ import annotations
@@ -26,7 +34,7 @@ import time
 import unicodedata
 from typing import Any
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -645,8 +653,8 @@ def estimate_consumed_cost_usd(payload: dict[str, Any]) -> float | None:
     return None
 
 
-def format_cost(usd: float | None) -> str:
-    """将预计消耗 token 价值格式化为紧凑美元段落（按消耗档位渐进着色）。"""
+def format_cost(usd: float | None, burn_alert: bool = False) -> str:
+    """将预计消耗 token 价值格式化为紧凑美元段落（按消耗档位渐进着色，异常烧钱红警高亮）。"""
     if usd is None or isinstance(usd, bool) or not math.isfinite(usd) or usd <= 0.0:
         return ""
     if usd >= 100.0:
@@ -658,6 +666,8 @@ def format_cost(usd: float | None) -> str:
     else:
         text = "<$0.001"
 
+    if burn_alert:
+        return f"{BOLD}{FG_BRIGHT_RED}[!] {text}{RESET}"
     if usd >= 10.0:
         color = FG_BRIGHT_RED
     elif usd >= 2.0:
@@ -665,6 +675,327 @@ def format_cost(usd: float | None) -> str:
     else:
         color = FG_GREEN
     return f"{color}{text}{RESET}"
+
+
+def extract_cache_metrics(ctx_obj: dict[str, Any] | None) -> tuple[float | None, int, int]:
+    """提取缓存读写 token 及命中率百分比：(hit_pct, cache_read_tokens, cache_create_tokens)。"""
+    if not isinstance(ctx_obj, dict):
+        return None, 0, 0
+    cur_usage = ctx_obj.get("current_usage") if isinstance(ctx_obj.get("current_usage"), dict) else {}
+
+    def _pick(*vals: Any) -> float:
+        for v in vals:
+            n = _valid_nonneg_number(v)
+            if n is not None and n > 0.0:
+                return n
+        return 0.0
+
+    cache_read = _pick(cur_usage.get("cache_read_input_tokens"), ctx_obj.get("cache_read_input_tokens"))
+    cache_create = _pick(cur_usage.get("cache_creation_input_tokens"), ctx_obj.get("cache_creation_input_tokens"))
+    cur_in = _pick(cur_usage.get("input_tokens"))
+    total_in = _pick(ctx_obj.get("total_input_tokens"))
+
+    if cache_read <= 0.0 and cache_create <= 0.0:
+        return None, 0, 0
+
+    if cur_in > 0.0:
+        denom = cur_in + cache_read + cache_create
+    elif total_in > 0.0:
+        denom = max(total_in, cache_read + cache_create)
+    else:
+        denom = cache_read + cache_create
+
+    hit_pct = clamp((cache_read / denom) * 100.0, 0.0, 100.0) if denom > 0.0 and cache_read > 0.0 else 0.0
+    return hit_pct, int(round(cache_read)), int(round(cache_create))
+
+
+def format_cache_hit(hit_pct: float | None) -> str:
+    """将缓存命中率格式化为紧凑段落（高命中绿、中灰、低黄）。"""
+    if hit_pct is None or isinstance(hit_pct, bool) or not math.isfinite(hit_pct):
+        return ""
+    pct = clamp(float(hit_pct), 0.0, 100.0)
+    if pct >= 60.0:
+        color = FG_GREEN
+    elif pct >= 25.0:
+        color = FG_CYAN
+    else:
+        color = FG_YELLOW
+    return f"{FG_GRAY}cache{RESET} {color}{pct:.0f}%{RESET}"
+
+
+def extract_token_totals(ctx_obj: dict[str, Any] | None) -> tuple[int, int, int, int]:
+    """提取 (input_tokens, output_tokens, cache_read_tokens, cache_create_tokens)。"""
+    if not isinstance(ctx_obj, dict):
+        return 0, 0, 0, 0
+    cur_usage = ctx_obj.get("current_usage") if isinstance(ctx_obj.get("current_usage"), dict) else {}
+    _, cache_read, cache_create = extract_cache_metrics(ctx_obj)
+
+    total_in = _valid_nonneg_number(ctx_obj.get("total_input_tokens"))
+    total_out = _valid_nonneg_number(ctx_obj.get("total_output_tokens"))
+    cur_in = _valid_nonneg_number(cur_usage.get("input_tokens"))
+    cur_out = _valid_nonneg_number(cur_usage.get("output_tokens"))
+
+    in_tok = int(round(total_in if total_in is not None else (cur_in or 0.0)))
+    out_tok = int(round(total_out if total_out is not None else (cur_out or 0.0)))
+    return in_tok, out_tok, cache_read, cache_create
+
+
+def get_burn_alert_threshold_usd() -> float:
+    raw = os.environ.get("AGY_STATUSLINE_BURN_ALERT_USD", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0.0:
+                return val
+        except ValueError:
+            pass
+    return 5.0
+
+
+BURN_SPIKE_WINDOW_SECONDS = 120.0
+BURN_SPIKE_DELTA_TOKENS = 150_000
+BURN_SPIKE_DELTA_USD = 1.50
+LEDGER_SYNC_MIN_INTERVAL_SECONDS = 3.0
+
+
+def db_file_path() -> str | None:
+    """解析 SQLite 会话账本路径；环境变量设为 off/none 时返回 None 禁用落盘。"""
+    custom = os.environ.get("AGY_STATUSLINE_DB_PATH")
+    if custom is not None:
+        cleaned = custom.strip()
+        if not cleaned or cleaned.lower() in ("off", "none", "0", "false"):
+            return None
+        return os.path.expanduser(cleaned)
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "agy-quota-statusline", "usage.db")
+
+
+def _extract_project_basename(payload: dict[str, Any]) -> str:
+    """仅提取脱敏末级目录名，严禁保存绝对路径。"""
+    for key in ("workspace", "cwd", "project_dir", "project"):
+        val = payload.get(key)
+        if isinstance(val, dict):
+            val = val.get("current_dir") or val.get("project_dir") or val.get("name")
+        if isinstance(val, str) and val.strip():
+            cleaned = val.strip().rstrip("/\\")
+            base = os.path.basename(cleaned)
+            if base and base not in (".", ".."):
+                return base[:48]
+    return ""
+
+
+def _init_ledger_schema(conn: Any) -> None:
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            conversation_id TEXT PRIMARY KEY,
+            agent TEXT NOT NULL DEFAULT 'agy',
+            project TEXT NOT NULL DEFAULT '',
+            model_id TEXT NOT NULL DEFAULT '',
+            model_name TEXT NOT NULL DEFAULT '',
+            model_family TEXT NOT NULL DEFAULT '',
+            agent_state TEXT NOT NULL DEFAULT 'idle',
+            first_seen REAL NOT NULL,
+            last_seen REAL NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_create_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_usd REAL NOT NULL DEFAULT 0.0,
+            cost_estimated INTEGER NOT NULL DEFAULT 1,
+            ctx_used_pct REAL NOT NULL DEFAULT 0.0,
+            burn_alert INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(last_seen DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sessions_cost ON sessions(cost_usd DESC)")
+
+
+def _upsert_session_row(
+    db_path: str,
+    conv_id: str,
+    project: str,
+    model_id: str,
+    model_name: str,
+    model_family: str,
+    agent_state: str,
+    now_ts: float,
+    in_tok: int,
+    out_tok: int,
+    cache_read: int,
+    cache_create: int,
+    cost_usd: float,
+    cost_estimated: bool,
+    ctx_used_pct: float,
+    burn_alert: bool,
+) -> None:
+    import sqlite3
+
+    db_dir = os.path.dirname(os.path.abspath(db_path))
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
+
+    total_tok = max(in_tok + out_tok, in_tok + out_tok + cache_read + cache_create if in_tok == 0 else in_tok + out_tok)
+    conn = sqlite3.connect(db_path, timeout=0.5)
+    try:
+        _init_ledger_schema(conn)
+        conn.execute(
+            """
+            INSERT INTO sessions (
+                conversation_id, agent, project, model_id, model_name, model_family,
+                agent_state, first_seen, last_seen,
+                input_tokens, output_tokens, cache_read_tokens, cache_create_tokens, total_tokens,
+                cost_usd, cost_estimated, ctx_used_pct, burn_alert
+            ) VALUES (?, 'agy', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(conversation_id) DO UPDATE SET
+                project = CASE WHEN excluded.project != '' THEN excluded.project ELSE sessions.project END,
+                model_id = CASE WHEN excluded.model_id != '' THEN excluded.model_id ELSE sessions.model_id END,
+                model_name = CASE WHEN excluded.model_name != '' THEN excluded.model_name ELSE sessions.model_name END,
+                model_family = CASE WHEN excluded.model_family != '' THEN excluded.model_family ELSE sessions.model_family END,
+                agent_state = excluded.agent_state,
+                last_seen = MAX(sessions.last_seen, excluded.last_seen),
+                input_tokens = MAX(sessions.input_tokens, excluded.input_tokens),
+                output_tokens = MAX(sessions.output_tokens, excluded.output_tokens),
+                cache_read_tokens = MAX(sessions.cache_read_tokens, excluded.cache_read_tokens),
+                cache_create_tokens = MAX(sessions.cache_create_tokens, excluded.cache_create_tokens),
+                total_tokens = MAX(sessions.total_tokens, excluded.total_tokens),
+                cost_usd = MAX(sessions.cost_usd, excluded.cost_usd),
+                cost_estimated = CASE WHEN excluded.cost_estimated = 0 THEN 0 ELSE sessions.cost_estimated END,
+                ctx_used_pct = excluded.ctx_used_pct,
+                burn_alert = MAX(sessions.burn_alert, excluded.burn_alert)
+            """,
+            (
+                conv_id,
+                project,
+                model_id,
+                model_name,
+                model_family,
+                agent_state,
+                now_ts,
+                now_ts,
+                in_tok,
+                out_tok,
+                cache_read,
+                cache_create,
+                total_tok,
+                round(cost_usd, 6),
+                1 if cost_estimated else 0,
+                round(ctx_used_pct, 2),
+                1 if burn_alert else 0,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def evaluate_burn_and_sync_ledger(
+    payload: dict[str, Any],
+    cost_usd: float | None,
+    now_ts: float,
+    use_state: bool = True,
+    record_ledger: bool = True,
+) -> bool:
+    """评估异常烧钱红警（绝对阈值或 2 分钟内短时骤增），并按节流条件增量写入 SQLite 账本。"""
+    ctx_obj = payload.get("context_window") if isinstance(payload.get("context_window"), dict) else None
+    in_tok, out_tok, cache_read, cache_create = extract_token_totals(ctx_obj)
+    total_tok = in_tok + out_tok + (cache_read + cache_create if in_tok == 0 else 0)
+    usd = float(cost_usd) if cost_usd is not None and math.isfinite(cost_usd) and cost_usd > 0.0 else 0.0
+
+    threshold_usd = get_burn_alert_threshold_usd()
+    burn_alert = usd >= threshold_usd
+
+    conv_id = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
+    state_key = conv_id or "default"
+
+    if not use_state:
+        return burn_alert
+
+    path = state_file_path()
+    state = load_speed_state(path)
+    slot = state.get(state_key) if isinstance(state.get(state_key), dict) else {}
+    new_slot = dict(slot)
+    state_changed = False
+
+    # 1. 滚动 120s 窗口检测短时高烧（如 Agent 陷入重试死循环）
+    anchor_ts = slot.get("burn_anchor_ts")
+    anchor_tok = slot.get("burn_anchor_tokens")
+    anchor_usd = slot.get("burn_anchor_usd")
+    if (
+        not isinstance(anchor_ts, (int, float))
+        or not isinstance(anchor_tok, (int, float))
+        or not isinstance(anchor_usd, (int, float))
+        or now_ts < float(anchor_ts)
+        or (now_ts - float(anchor_ts)) > BURN_SPIKE_WINDOW_SECONDS
+        or total_tok < int(anchor_tok)
+    ):
+        new_slot["burn_anchor_ts"] = now_ts
+        new_slot["burn_anchor_tokens"] = total_tok
+        new_slot["burn_anchor_usd"] = usd
+        state_changed = True
+    else:
+        dt = now_ts - float(anchor_ts)
+        delta_tok = total_tok - int(anchor_tok)
+        delta_usd = usd - float(anchor_usd)
+        if dt > 0.0 and (delta_tok >= BURN_SPIKE_DELTA_TOKENS or delta_usd >= BURN_SPIKE_DELTA_USD):
+            burn_alert = True
+
+    # 2. 节流写入 SQLite 账本（仅在有真实消耗且达到节流周期时延迟导入 sqlite3）
+    has_meaningful_usage = bool(conv_id) and (total_tok > 0 or usd > 0.0)
+    db_path = db_file_path() if record_ledger else None
+    if has_meaningful_usage and db_path:
+        last_sync_ts = slot.get("last_db_sync_ts")
+        last_sync_tok = slot.get("last_db_tokens")
+        last_sync_usd = slot.get("last_db_usd")
+        is_first_sync = not isinstance(last_sync_ts, (int, float))
+        elapsed = (now_ts - float(last_sync_ts)) if isinstance(last_sync_ts, (int, float)) else 9999.0
+        usage_changed = (
+            last_sync_tok != total_tok
+            or not isinstance(last_sync_usd, (int, float))
+            or abs(usd - float(last_sync_usd)) >= 0.0005
+        )
+        if is_first_sync or (usage_changed and elapsed >= LEDGER_SYNC_MIN_INTERVAL_SECONDS):
+            try:
+                model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
+                cost_obj = payload.get("cost") if isinstance(payload.get("cost"), dict) else {}
+                reported_usd = _valid_nonneg_number(cost_obj.get("total_usd"))
+                cost_estimated = not (reported_usd is not None and reported_usd > 0.0 and not cost_obj.get("estimated", False))
+                used_pct = _valid_nonneg_number(ctx_obj.get("used_percentage")) if ctx_obj else None
+                _upsert_session_row(
+                    db_path=db_path,
+                    conv_id=conv_id,
+                    project=_extract_project_basename(payload),
+                    model_id=str(model_obj.get("id") or "").strip(),
+                    model_name=str(model_obj.get("display_name") or model_obj.get("id") or "").strip(),
+                    model_family=detect_model_family(model_obj) or "",
+                    agent_state=str(payload.get("agent_state") or "idle").strip(),
+                    now_ts=now_ts,
+                    in_tok=in_tok,
+                    out_tok=out_tok,
+                    cache_read=cache_read,
+                    cache_create=cache_create,
+                    cost_usd=usd,
+                    cost_estimated=cost_estimated,
+                    ctx_used_pct=clamp(used_pct, 0.0, 100.0) if used_pct is not None else 0.0,
+                    burn_alert=burn_alert,
+                )
+                new_slot["last_db_sync_ts"] = now_ts
+                new_slot["last_db_tokens"] = total_tok
+                new_slot["last_db_usd"] = usd
+                state_changed = True
+            except Exception:
+                # 账本写入失败绝不影响单行状态栏渲染与退出码
+                pass
+
+    if state_changed:
+        new_slot["updated_at"] = now_ts
+        state[state_key] = new_slot
+        save_speed_state(path, state)
+
+    return burn_alert
 
 
 def visible_width(text: str) -> int:
@@ -719,6 +1050,8 @@ def build_single_line(
     include_speed: bool,
     include_cost: bool,
     en: bool,
+    cache_str: str = "",
+    include_cache: bool = False,
 ) -> str:
     sep = f" {FG_GRAY}·{RESET} "
     pipe = f" {FG_GRAY}│{RESET} "
@@ -751,7 +1084,8 @@ def build_single_line(
 
     model_str = format_model(model_obj, compact=compact_model) if include_model else ""
     ctx_str = format_context(ctx_obj)
-    meta_parts = [p for p in (spd, mode_str, model_str, ctx_str, cst) if p]
+    cch = cache_str if include_cache else ""
+    meta_parts = [p for p in (spd, mode_str, model_str, ctx_str, cch, cst) if p]
     meta_str = sep.join(meta_parts)
 
     if meta_str:
@@ -910,6 +1244,7 @@ def render_statusline(
     now_ts: float | None = None,
     speed_override: tuple[float | None, bool] | None = None,
     use_quota_state: bool = True,
+    record_ledger: bool = True,
 ) -> str:
     now = now_utc or datetime.now(timezone.utc)
     ts = time.time() if now_ts is None else float(now_ts)
@@ -932,7 +1267,19 @@ def render_statusline(
     else:
         rate, is_live = compute_output_speed(payload, now_ts=ts)
     speed_str = format_speed(rate, is_live)
-    cost_str = format_cost(estimate_consumed_cost_usd(payload))
+
+    cost_usd = estimate_consumed_cost_usd(payload)
+    burn_alert = evaluate_burn_and_sync_ledger(
+        payload=payload,
+        cost_usd=cost_usd,
+        now_ts=ts,
+        use_state=use_quota_state,
+        record_ledger=record_ledger and use_quota_state,
+    )
+    cost_str = format_cost(cost_usd, burn_alert=burn_alert)
+
+    cache_hit_pct, _, _ = extract_cache_metrics(ctx_obj)
+    cache_str = format_cache_hit(cache_hit_pct)
 
     if use_quota_state:
         five_h, weekly, others = stabilize_quota_selection(payload, quota_obj, model_obj, now, ts)
@@ -941,21 +1288,23 @@ def render_statusline(
     has_any_quota = five_h is not None or weekly is not None or bool(others)
 
     # 严格单行：按终端实时宽度从完整到精简依次降级，优先保留 5h / 周额度、实时速度与预计价值
-    # (bar_w, show_reset, include_model, compact_model, include_meta, include_speed, include_cost)
+    # (bar_w, show_reset, include_model, compact_model, include_meta, include_speed, include_cost, include_cache)
     tiers = (
-        (8, True, True, False, True, True, True),
-        (6, True, True, True, True, True, True),
-        (0, True, True, True, True, True, True),
-        (0, True, False, True, True, True, True),
-        (0, True, False, True, False, True, True),
-        (0, True, False, True, False, True, False),
-        (0, True, False, True, False, False, True),
-        (0, True, False, True, False, False, False),
-        (0, False, False, True, False, False, False),
+        (8, True, True, False, True, True, True, True),
+        (8, True, True, False, True, True, True, False),
+        (6, True, True, True, True, True, True, True),
+        (6, True, True, True, True, True, True, False),
+        (0, True, True, True, True, True, True, False),
+        (0, True, False, True, True, True, True, False),
+        (0, True, False, True, False, True, True, False),
+        (0, True, False, True, False, True, False, False),
+        (0, True, False, True, False, False, True, False),
+        (0, True, False, True, False, False, False, False),
+        (0, False, False, True, False, False, False, False),
     )
 
     last_line = ""
-    for bar_w, show_reset, include_model, compact_model, include_meta, include_speed, include_cost in tiers:
+    for bar_w, show_reset, include_model, compact_model, include_meta, include_speed, include_cost, include_cache in tiers:
         line = build_single_line(
             state_icon=state_icon,
             five_h=five_h,
@@ -975,6 +1324,8 @@ def render_statusline(
             include_speed=include_speed,
             include_cost=include_cost,
             en=en,
+            cache_str=cache_str,
+            include_cache=include_cache,
         )
         last_line = line
         if visible_width(line) <= max(cols - 2, 20):
@@ -992,9 +1343,15 @@ def demo_payload() -> dict[str, Any]:
             "used_percentage": 18.4,
             "total_input_tokens": 88244,
             "total_output_tokens": 1240,
+            "current_usage": {
+                "input_tokens": 24000,
+                "output_tokens": 1240,
+                "cache_read_input_tokens": 64244,
+                "cache_creation_input_tokens": 0,
+            },
         },
         "cost": {"total_usd": 0.4213, "subagent_usd": 0.0, "estimated": False},
-        "terminal_width": 130,
+        "terminal_width": 140,
         "quota": {
             "gemini-5h": {"remaining_fraction": 0.78, "reset_in_seconds": 9900},
             "gemini-weekly": {"remaining_fraction": 0.92, "reset_in_seconds": 518400},
@@ -1002,14 +1359,491 @@ def demo_payload() -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# 独立 CLI 子命令：status / sessions / help（复用本地 SQLite 账本，零第三方依赖）
+# ---------------------------------------------------------------------------
+def format_compact_tokens(n: int) -> str:
+    n = max(0, int(n))
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def _pad_visible(text: str, target_width: int, align: str = "left") -> str:
+    vw = visible_width(text)
+    pad = max(0, target_width - vw)
+    if align == "right":
+        return (" " * pad) + text
+    return text + (" " * pad)
+
+
+def _truncate_text(text: str, max_width: int) -> str:
+    if visible_width(text) <= max_width:
+        return text
+    out: list[str] = []
+    w = 0
+    for ch in text:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if w + cw + 1 > max_width:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out) + "…"
+
+
+def _format_relative_time(ts: float, now_ts: float, en: bool) -> str:
+    diff = max(0, int(now_ts - ts))
+    if diff < 60:
+        return f"{diff}s ago" if en else f"{diff}秒前"
+    if diff < 3600:
+        m = diff // 60
+        return f"{m}m ago" if en else f"{m}分钟前"
+    if diff < 86400:
+        h = diff // 3600
+        return f"{h}h ago" if en else f"{h}小时前"
+    d = diff // 86400
+    return f"{d}d ago" if en else f"{d}天前"
+
+
+def _row_cache_hit_pct(row: dict[str, Any]) -> float | None:
+    cr = int(row.get("cache_read_tokens") or 0)
+    cc = int(row.get("cache_create_tokens") or 0)
+    in_tok = int(row.get("input_tokens") or 0)
+    if cr <= 0 and cc <= 0:
+        return None
+    denom = max(in_tok, cr + cc) if in_tok > 0 else (cr + cc)
+    return clamp((cr / denom) * 100.0, 0.0, 100.0) if denom > 0 and cr > 0 else 0.0
+
+
+def demo_ledger_rows(now_ts: float | None = None) -> list[dict[str, Any]]:
+    ts = time.time() if now_ts is None else float(now_ts)
+    return [
+        {
+            "conversation_id": "demo-payment-retry-01",
+            "agent": "agy",
+            "project": "mobile-android",
+            "model_id": "claude-opus-5-5",
+            "model_name": "Claude Opus 5.5",
+            "model_family": "claude",
+            "agent_state": "working",
+            "first_seen": ts - 2400,
+            "last_seen": ts - 18,
+            "input_tokens": 362_400,
+            "output_tokens": 55_800,
+            "cache_read_tokens": 210_000,
+            "cache_create_tokens": 28_000,
+            "total_tokens": 418_200,
+            "cost_usd": 5.84,
+            "cost_estimated": 1,
+            "ctx_used_pct": 64.0,
+            "burn_alert": 1,
+        },
+        {
+            "conversation_id": "demo-compose-nav-02",
+            "agent": "agy",
+            "project": "mobile-android",
+            "model_id": "gemini-4-neon-high",
+            "model_name": "Gemini 4 Neon (High)",
+            "model_family": "gemini",
+            "agent_state": "idle",
+            "first_seen": ts - 14400,
+            "last_seen": ts - 5400,
+            "input_tokens": 182_000,
+            "output_tokens": 23_600,
+            "cache_read_tokens": 134_000,
+            "cache_create_tokens": 12_000,
+            "total_tokens": 205_600,
+            "cost_usd": 2.19,
+            "cost_estimated": 1,
+            "ctx_used_pct": 31.0,
+            "burn_alert": 0,
+        },
+        {
+            "conversation_id": "demo-statusline-v04",
+            "agent": "agy",
+            "project": "agy-quota-statusline",
+            "model_id": "gemini-4-neon-high",
+            "model_name": "Gemini 4 Neon (High)",
+            "model_family": "gemini",
+            "agent_state": "idle",
+            "first_seen": ts - 90000,
+            "last_seen": ts - 86400,
+            "input_tokens": 82_100,
+            "output_tokens": 14_300,
+            "cache_read_tokens": 64_000,
+            "cache_create_tokens": 5_000,
+            "total_tokens": 96_400,
+            "cost_usd": 0.91,
+            "cost_estimated": 0,
+            "ctx_used_pct": 19.0,
+            "burn_alert": 0,
+        },
+    ]
+
+
+def load_ledger_rows(db_path: str | None = None) -> list[dict[str, Any]]:
+    path = db_path if db_path is not None else db_file_path()
+    if not path or not os.path.exists(path):
+        return []
+    import sqlite3
+
+    conn = sqlite3.connect(path, timeout=1.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        _init_ledger_schema(conn)
+        cur = conn.execute("SELECT * FROM sessions ORDER BY last_seen DESC")
+        return [dict(r) for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def _filter_rows(
+    rows: list[dict[str, Any]],
+    since_ts: float | None = None,
+    model_substr: str | None = None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    m_low = (model_substr or "").strip().lower()
+    for r in rows:
+        if since_ts is not None and float(r.get("last_seen") or 0.0) < since_ts:
+            continue
+        if m_low:
+            hay = f"{r.get('model_id', '')} {r.get('model_name', '')} {r.get('model_family', '')}".lower()
+            if m_low not in hay:
+                continue
+        out.append(r)
+    return out
+
+
+def _sort_rows(rows: list[dict[str, Any]], sort_key: str) -> list[dict[str, Any]]:
+    if sort_key == "cost":
+        return sorted(rows, key=lambda r: (float(r.get("cost_usd") or 0.0), float(r.get("last_seen") or 0.0)), reverse=True)
+    if sort_key == "tokens":
+        return sorted(rows, key=lambda r: (int(r.get("total_tokens") or 0), float(r.get("last_seen") or 0.0)), reverse=True)
+    if sort_key == "cache":
+        return sorted(rows, key=lambda r: (_row_cache_hit_pct(r) or -1.0, int(r.get("total_tokens") or 0)), reverse=True)
+    return sorted(rows, key=lambda r: float(r.get("last_seen") or 0.0), reverse=True)
+
+
+def render_sessions_report(
+    rows: list[dict[str, Any]],
+    sort_key: str = "cost",
+    limit: int = 10,
+    en: bool = False,
+    now_ts: float | None = None,
+) -> str:
+    ts = time.time() if now_ts is None else float(now_ts)
+    ordered = _sort_rows(rows, sort_key)[: max(1, limit)]
+    if not ordered:
+        return (
+            f"{FG_GRAY}No local session records yet. Run agy with agy-quota-statusline enabled, or try `--demo`.{RESET}"
+            if en
+            else f"{FG_GRAY}暂无本地会话记录。正常使用 agy 一段时间后将自动入库，或运行 `sessions --demo` 预览。{RESET}"
+        )
+
+    title = (
+        f"{BOLD}{FG_CYAN}agy-quota-statusline · Sessions (sorted by {sort_key}, top {len(ordered)}){RESET}"
+        if en
+        else f"{BOLD}{FG_CYAN}agy-quota-statusline · 会话消耗排行（按 {sort_key} 排序，共 {len(ordered)} 条）{RESET}"
+    )
+    hdr = (
+        f"{FG_GRAY}"
+        + _pad_visible("#", 3) + " "
+        + _pad_visible("SESSION / PROJECT", 24) + " "
+        + _pad_visible("MODEL", 16) + " "
+        + _pad_visible("TOKENS", 8, "right") + " "
+        + _pad_visible("CACHE", 6, "right") + " "
+        + _pad_visible("EST. USD", 10, "right") + " "
+        + _pad_visible("ACTIVE", 8, "right")
+        + f"{RESET}"
+    )
+    divider = f"{FG_GRAY}{'─' * 81}{RESET}"
+    lines = [title, divider, hdr, divider]
+
+    for idx, r in enumerate(ordered, start=1):
+        proj = str(r.get("project") or "").strip()
+        cid = str(r.get("conversation_id") or "")
+        label = f"{proj} ({cid[:6]})" if proj else cid[:20]
+        label = _truncate_text(label, 24)
+
+        m_raw = str(r.get("model_name") or r.get("model_id") or "--")
+        m_short = _truncate_text(
+            format_model({"id": r.get("model_id", ""), "display_name": m_raw}, compact=True),
+            16,
+        )
+        m_plain = _truncate_text(ANSI_RE.sub("", m_short), 16)
+
+        tok_str = format_compact_tokens(int(r.get("total_tokens") or 0))
+        c_pct = _row_cache_hit_pct(r)
+        cache_str = f"{c_pct:.0f}%" if c_pct is not None else "--"
+        usd = float(r.get("cost_usd") or 0.0)
+        is_alert = bool(r.get("burn_alert")) or usd >= get_burn_alert_threshold_usd()
+        usd_plain = f"~${usd:.2f}" if usd >= 0.01 else (f"~${usd:.3f}" if usd > 0 else "$0.00")
+        if is_alert:
+            usd_col = f"{BOLD}{FG_BRIGHT_RED}! {usd_plain}{RESET}"
+        elif usd >= 2.0:
+            usd_col = f"{FG_BRIGHT_YELLOW}{usd_plain}{RESET}"
+        else:
+            usd_col = f"{FG_GREEN}{usd_plain}{RESET}"
+
+        ago = _format_relative_time(float(r.get("last_seen") or ts), ts, en=en)
+        rank_str = f"{BOLD}{FG_BRIGHT_YELLOW}#{idx}{RESET}" if idx == 1 else f"{FG_GRAY}#{idx}{RESET}"
+        name_col = f"{BOLD}{FG_WHITE}{label}{RESET}" if idx == 1 else label
+
+        row_line = (
+            _pad_visible(rank_str, 3) + " "
+            + _pad_visible(name_col, 24) + " "
+            + _pad_visible(f"{FG_CYAN}{m_plain}{RESET}", 16) + " "
+            + _pad_visible(tok_str, 8, "right") + " "
+            + _pad_visible(cache_str, 6, "right") + " "
+            + _pad_visible(usd_col, 10, "right") + " "
+            + _pad_visible(f"{FG_GRAY}{ago}{RESET}", 8, "right")
+        )
+        lines.append(row_line)
+
+    note = (
+        f"{FG_GRAY}Note: USD values are estimates from public token pricing when provider billing is unavailable.{RESET}"
+        if en
+        else f"{FG_GRAY}说明：未返回官方账单时，美元金额按模型公开单价估算，最终消耗以官方账单为准。{RESET}"
+    )
+    lines.append(divider)
+    lines.append(note)
+    return "\n".join(lines)
+
+
+def render_status_summary(rows: list[dict[str, Any]], en: bool = False, now_ts: float | None = None) -> str:
+    ts = time.time() if now_ts is None else float(now_ts)
+    if not rows:
+        return (
+            f"{FG_GRAY}No local usage ledger found yet. Use agy with statusLine enabled, or run `status --demo`.{RESET}"
+            if en
+            else f"{FG_GRAY}暂无本地消耗账本数据。使用 agy 后将自动记录，或运行 `status --demo` 查看示例。{RESET}"
+        )
+
+    day_start = ts - 86400.0
+    week_start = ts - 7 * 86400.0
+
+    def _agg(subset: list[dict[str, Any]]) -> tuple[int, int, float, float | None, int]:
+        toks = sum(int(r.get("total_tokens") or 0) for r in subset)
+        usd = sum(float(r.get("cost_usd") or 0.0) for r in subset)
+        alerts = sum(1 for r in subset if r.get("burn_alert"))
+        cr = sum(int(r.get("cache_read_tokens") or 0) for r in subset)
+        cc = sum(int(r.get("cache_create_tokens") or 0) for r in subset)
+        inp = sum(int(r.get("input_tokens") or 0) for r in subset)
+        if cr > 0:
+            denom = max(inp, cr + cc) if inp > 0 else (cr + cc)
+            avg_cache = clamp((cr / denom) * 100.0, 0.0, 100.0) if denom > 0 else None
+        else:
+            avg_cache = None
+        return len(subset), toks, usd, avg_cache, alerts
+
+    today_n, today_tok, today_usd, today_cache, today_alerts = _agg(_filter_rows(rows, since_ts=day_start))
+    wk_n, wk_tok, wk_usd, wk_cache, wk_alerts = _agg(_filter_rows(rows, since_ts=week_start))
+    all_n, all_tok, all_usd, all_cache, all_alerts = _agg(rows)
+
+    def _fmt_row(lbl: str, cnt: int, tok: int, usd: float, c_pct: float | None, alerts: int) -> str:
+        c_str = f"{c_pct:.0f}%" if c_pct is not None else "--"
+        a_str = f" {FG_BRIGHT_RED}[!] {alerts}{RESET}" if alerts > 0 else ""
+        return (
+            _pad_visible(f"{BOLD}{lbl}{RESET}", 14) + " "
+            + _pad_visible(str(cnt), 6, "right") + "  "
+            + _pad_visible(format_compact_tokens(tok), 9, "right") + "  "
+            + _pad_visible(f"{FG_GREEN}~${usd:.2f}{RESET}", 10, "right") + "  "
+            + _pad_visible(f"{FG_CYAN}{c_str}{RESET}", 7, "right")
+            + a_str
+        )
+
+    title = (
+        f"{BOLD}{FG_CYAN}agy-quota-statusline v{__version__} · Local Usage Summary{RESET}"
+        if en
+        else f"{BOLD}{FG_CYAN}agy-quota-statusline v{__version__} · 本地消耗总览{RESET}"
+    )
+    divider = f"{FG_GRAY}{'─' * 62}{RESET}"
+    hdr = (
+        f"{FG_GRAY}"
+        + _pad_visible("WINDOW" if en else "周期", 14) + " "
+        + _pad_visible("CHATS" if en else "会话", 6, "right") + "  "
+        + _pad_visible("TOKENS", 9, "right") + "  "
+        + _pad_visible("EST. USD", 10, "right") + "  "
+        + _pad_visible("CACHE", 7, "right")
+        + f"{RESET}"
+    )
+
+    lines = [
+        title,
+        divider,
+        hdr,
+        divider,
+        _fmt_row("Last 24h" if en else "近 24 小时", today_n, today_tok, today_usd, today_cache, today_alerts),
+        _fmt_row("Last 7d" if en else "近 7 天", wk_n, wk_tok, wk_usd, wk_cache, wk_alerts),
+        _fmt_row("All Time" if en else "历史累计", all_n, all_tok, all_usd, all_cache, all_alerts),
+        divider,
+    ]
+
+    top_cost = _sort_rows(rows, "cost")[0]
+    top_proj = str(top_cost.get("project") or top_cost.get("conversation_id", "")[:12])
+    top_msg = (
+        f"{FG_GRAY}Heaviest session:{RESET} {BOLD}{top_proj}{RESET} "
+        f"({format_compact_tokens(int(top_cost.get('total_tokens') or 0))}, {FG_BRIGHT_YELLOW}~${float(top_cost.get('cost_usd') or 0.0):.2f}{RESET})"
+        if en
+        else f"{FG_GRAY}最高消耗会话：{RESET}{BOLD}{top_proj}{RESET} "
+        f"({format_compact_tokens(int(top_cost.get('total_tokens') or 0))}，{FG_BRIGHT_YELLOW}~${float(top_cost.get('cost_usd') or 0.0):.2f}{RESET})"
+    )
+    lines.append(top_msg)
+    return "\n".join(lines)
+
+
+def print_help() -> None:
+    print(
+        f"""agy-quota-statusline {__version__} (alias: aq)
+
+Usage:
+  agy-quota-statusline                 Read agy JSON from stdin and render single-line status bar
+  agy-quota-statusline status [FLAGS]  Show local 24h / 7d / all-time token & cost summary
+  agy-quota-statusline sessions [FLAGS] Rank sessions by cost, tokens, cache hit, or recency
+  agy-quota-statusline --demo          Preview single-line status bar offline
+  agy-quota-statusline --version       Print version
+
+Flags for `sessions`:
+  --sort cost|tokens|cache|time   Sort order (default: cost)
+  --limit N                       Max rows to show (default: 10)
+  --today                         Filter to last 24 hours
+  --week                          Filter to last 7 days
+  --model NAME                    Filter by model substring (e.g. claude, gemini)
+  --demo                          Preview with sample ledger data
+  --json                          Output structured JSON
+
+Flags for `status`:
+  --demo                          Preview with sample ledger data
+  --json                          Output structured JSON
+
+Environment:
+  AGY_STATUSLINE_LANG=zh|en       UI language (default: zh)
+  AGY_STATUSLINE_DB_PATH=PATH     Custom SQLite ledger path (set `off` to disable)
+  AGY_STATUSLINE_BURN_ALERT_USD=5 Burn alert USD threshold (default: 5.0)"""
+    )
+
+
+def _run_cli_subcommand(args: list[str]) -> int:
+    sub = args[0]
+    rest = args[1:]
+    en = is_english_mode()
+    use_demo = "--demo" in rest
+    as_json = "--json" in rest
+
+    if sub in ("help", "-h", "--help"):
+        print_help()
+        return 0
+
+    if sub == "status":
+        rows = demo_ledger_rows() if use_demo else load_ledger_rows()
+        if as_json:
+            now_ts = time.time()
+            summary = {
+                "version": __version__,
+                "db_path": db_file_path(),
+                "total_sessions": len(rows),
+                "total_tokens": sum(int(r.get("total_tokens") or 0) for r in rows),
+                "total_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in rows), 4),
+                "last_24h_sessions": len(_filter_rows(rows, since_ts=now_ts - 86400.0)),
+                "last_7d_sessions": len(_filter_rows(rows, since_ts=now_ts - 7 * 86400.0)),
+                "burn_alert_sessions": sum(1 for r in rows if r.get("burn_alert")),
+            }
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(render_status_summary(rows, en=en))
+        return 0
+
+    if sub == "sessions":
+        sort_key = "cost"
+        limit = 10
+        since_ts: float | None = None
+        model_substr: str | None = None
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--sort" and i + 1 < len(rest):
+                sort_key = rest[i + 1].strip().lower()
+                i += 2
+            elif tok.startswith("--sort="):
+                sort_key = tok.split("=", 1)[1].strip().lower()
+                i += 1
+            elif tok == "--limit" and i + 1 < len(rest):
+                try:
+                    limit = max(1, int(rest[i + 1]))
+                except ValueError:
+                    print(f"Invalid --limit value: {rest[i + 1]}", file=sys.stderr)
+                    return 2
+                i += 2
+            elif tok.startswith("--limit="):
+                try:
+                    limit = max(1, int(tok.split("=", 1)[1]))
+                except ValueError:
+                    print(f"Invalid --limit value: {tok}", file=sys.stderr)
+                    return 2
+                i += 1
+            elif tok == "--today":
+                since_ts = time.time() - 86400.0
+                i += 1
+            elif tok == "--week":
+                since_ts = time.time() - 7 * 86400.0
+                i += 1
+            elif tok == "--model" and i + 1 < len(rest):
+                model_substr = rest[i + 1]
+                i += 2
+            elif tok.startswith("--model="):
+                model_substr = tok.split("=", 1)[1]
+                i += 1
+            elif tok in ("--demo", "--json"):
+                i += 1
+            elif tok in ("-h", "--help"):
+                print_help()
+                return 0
+            else:
+                print(f"Unknown option for sessions: {tok}", file=sys.stderr)
+                return 2
+
+        if sort_key not in ("cost", "tokens", "cache", "time"):
+            print(f"Invalid --sort key: {sort_key} (choose from: cost, tokens, cache, time)", file=sys.stderr)
+            return 2
+
+        rows = demo_ledger_rows() if use_demo else load_ledger_rows()
+        filtered = _filter_rows(rows, since_ts=since_ts, model_substr=model_substr)
+        ordered = _sort_rows(filtered, sort_key)[:limit]
+
+        if as_json:
+            print(json.dumps({"sort": sort_key, "count": len(ordered), "sessions": ordered}, ensure_ascii=False, indent=2))
+        else:
+            print(render_sessions_report(ordered, sort_key=sort_key, limit=limit, en=en))
+        return 0
+
+    print(f"Unknown command: {sub}\nRun `agy-quota-statusline --help` for usage.", file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     if "--version" in args or "-v" in args:
         print(f"agy-quota-statusline {__version__}")
         return 0
+    if args and args[0] in ("status", "sessions", "help", "-h", "--help"):
+        return _run_cli_subcommand(args)
     if "--demo" in args:
-        print(render_statusline(demo_payload(), speed_override=(84.6, True), use_quota_state=False))
+        print(
+            render_statusline(
+                demo_payload(),
+                speed_override=(84.6, True),
+                use_quota_state=False,
+                record_ledger=False,
+            )
+        )
         return 0
+    if args:
+        return _run_cli_subcommand(args)
 
     try:
         raw = sys.stdin.read()

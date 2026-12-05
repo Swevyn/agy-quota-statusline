@@ -30,6 +30,7 @@
 
 ## 最近验证
 
+- 2026-12-06 02:40：运行 `python3 -m unittest discover -s tests -v`（27/27 通过，含缓存命中率、烧钱绝对阈值与短时骤增预警、SQLite 节流与 `/rewind` 峰值保护、不可写 DB 静默兜底、`status`/`sessions` 子命令筛选与异常码及 `aq` 软链安装卸载保护）、`bash -n install.sh`、中英文 `--demo` 实测及 20 次冷启动延迟压测（均值 ~91 ms，远低于 300 ms 刷新周期），并完成本地 `~/.local/bin/agy-quota-statusline` 与 `aq` 别名部署验收。
 - 2026-12-06 02:19：运行 `python3 -m unittest discover -s tests -v`（22/22 通过，含上报成本优先、目录价兜底、极小/高额分档着色与 36--140 列宽度降级测试）与 `bash -n install.sh`，抓取实机 `Google AI Pro` 载荷（`cost: null`）完成 6 档宽度真实渲染验收并部署至 `~/.local/bin/agy-quota-statusline`。
 - 2026-12-01 03:31：实测 GitHub `raw` 链接 HTTP 200，并在隔离临时 `HOME` 跑通远程 `curl | bash` 安装与 `--uninstall` 清理。
 - 2026-12-01 03:21：运行 `bash -n install.sh`、`python3 -m unittest discover -s tests -v`（9/9 通过）、`./bin/agy-quota-statusline.py --demo` 及根文档占位符与 `git diff --check` 均通过。
