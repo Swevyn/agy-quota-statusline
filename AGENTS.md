@@ -12,6 +12,7 @@ Antigravity CLI（`agy`）零外部依赖的单行实时配额状态栏插件，
 ```text
 agy-quota-statusline/
 ├── bin/                   # 状态栏核心可执行脚本（零外部依赖）
+├── skills/                # /aq 斜杠命令 Skill 模板（由 install.sh 托管安装／卸载）
 ├── tests/                 # 标准库 unittest 单测与 install.sh 沙箱端到端测试
 ├── docs/                  # 现行补充文档索引
 └── install.sh             # 一键安装、本地软链与无痕卸载入口

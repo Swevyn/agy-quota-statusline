@@ -27,9 +27,10 @@ curl -fsSL https://raw.githubusercontent.com/Swevyn/agy-quota-statusline/main/in
 ```
 
 安装脚本会自动完成以下步骤：
-1. 安装可执行脚本到 `~/.local/bin/agy-quota-statusline`。
-2. 自动备份现有 `~/.gemini/antigravity-cli/settings.json`（生成 `.bak.<timestamp>`）。
-3. 原子合并写入 `statusLine` 配置（保留你原有的主题、权限与信任目录设置），此后每次打开 `agy` 均自动带入生效。
+1. 安装可执行脚本到 `~/.local/bin/agy-quota-statusline`，并创建短别名软链 `aq`。
+2. 安装 `/aq` 斜杠命令 Skill 到 `~/.gemini/config/skills/aq/SKILL.md`（不覆盖已有非托管 Skill）。
+3. 自动备份现有 `~/.gemini/antigravity-cli/settings.json`（生成 `.bak.<timestamp>`）。
+4. 原子合并写入 `statusLine` 配置（保留你原有的主题、权限与信任目录设置），此后每次打开 `agy` 均自动带入生效。
 
 > 若当前已经打开了一个 `agy` 会话，在输入框直接执行 `/statusline ~/.local/bin/agy-quota-statusline` 即可立刻热生效；若首次挂载后额度显示 `--`，执行一次 `/usage` 触发官方刷新即可。
 
@@ -55,9 +56,10 @@ cd agy-quota-statusline
 
 ## 使用说明
 
-离线预览效果、查看本地账本与版本（安装器自动创建短别名 `aq`，若同名非托管文件已存在则跳过保护）：
+离线预览效果、查看本地账本与版本（安装器自动创建短别名 `aq` 与 `agy` 内置斜杠命令 `/aq`，若同名非托管文件已存在则跳过保护）：
 
 ```bash
+aq                         # 交互式终端直接输出本地消耗总览
 aq --demo
 aq --version
 aq status                  # 近 24h / 7d / 历史累计消耗总览
@@ -67,7 +69,9 @@ aq weekly                  # 周度趋势与 Gemini / Claude / GPT 模型家族�
 aq monthly                 # 月度趋势与模型家族消耗占比拆解（支持 --limit、--model）
 ```
 
-一键无痕卸载（自动删除脚本与托管的 `aq` 软链，并清理 `settings.json` 中由本插件写入的 `statusLine`，不会误删其他自定义状态栏）：
+在 `agy` 对话框内（重启一次 `agy` 生效）也可以直接使用斜杠命令：`/aq`、`/aq sessions --sort cost`、`/aq daily`、`/aq weekly`、`/aq monthly`。
+
+一键无痕卸载（自动删除脚本、托管的 `aq` 软链与 `/aq` Skill，并清理 `settings.json` 中由本插件写入的 `statusLine`，不会误删其他自定义状态栏）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Swevyn/agy-quota-statusline/main/install.sh | bash -s -- --uninstall
@@ -87,6 +91,7 @@ curl -fsSL https://raw.githubusercontent.com/Swevyn/agy-quota-statusline/main/in
 - `AGY_STATUSLINE_DUMP`：可选，设为 `1`（或在脚本目录创建 `.agy-quota-debug` 空文件）可将脱敏后的 `quota`、`model`、`cost` 与 `context_window` 结构写入 `/tmp/agy-quota-debug.json`，用于排查新模型配额桶命名与消耗估算；不包含邮箱与本地路径。
 - `AGY_STATUSLINE_STATE_DIR`：可选，自定义输出 token 速度采样状态缓存目录（默认使用系统临时目录）。
 - `AGY_STATUSLINE_INSTALL_DIR`：可选，覆盖安装目录（默认 `~/.local/bin`）。
+- `AGY_STATUSLINE_SKILL_DIR`：可选，覆盖 `/aq` Skill 安装目录（默认 `~/.gemini/config/skills/aq`）。
 - `AGY_SETTINGS_PATH`：可选，覆盖 `settings.json` 路径（默认 `~/.gemini/antigravity-cli/settings.json`）。
 
 ## 运行测试

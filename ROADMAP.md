@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已完成 Phase 2（v0.5.0：按日增量表 `daily_usage`、`aq daily` 12 周终端热力图与 `aq weekly`／`monthly` 模型家族占比报表）开发、全量测试与本地部署，等待确认是否推送远端及启动 Phase 3（v0.6.0 实时分屏侧边栏）。
+已完成 Phase 2（v0.5.0：按日增量表 `daily_usage`、`aq daily` 12 周终端热力图与 `aq weekly`／`monthly` 模型家族占比报表）及 `/aq` 斜杠命令集成，全量验证通过并同步至远端 `Swevyn/agy-quota-statusline`；下一步待确认启动 Phase 3（v0.6.0 实时分屏侧边栏）与体验打磨项。
 
 ## 进行中
 
@@ -12,8 +12,9 @@
 
 ## 待办
 
-- Phase 3（v0.6.0）：纯标准库 `sidebar` 多会话实时侧边栏与 iTerm2／Ghostty／tmux 一键 1/3 分屏
-- Phase 4（v0.7.0）：跨 Agent 只读 Adapter（可选接入 Claude Code / Codex 本地日志）
+- Phase 3（v0.6.0）：纯标准库 `aq sidebar` 多会话实时侧边栏与 iTerm2／Ghostty／tmux 一键右侧 1/3 分屏（`aq sidebar --split` + `/aq-sidebar` Skill）
+- 体验微调（可穿插或随 v0.5.1 先行）：子命令模糊纠错提示（如 `/aq stauts` 提示 `status`）、`aq doctor` 自检与账本诊断、费用/预算提醒配置（日/周预算上限）及 `aq export`（CSV/JSON）
+- Phase 4（v0.7.0）：跨 Agent 只读 Adapter（可选接入 Claude Code / Codex 本地日志统一账本与侧边栏）
 - 持续观察实机 `5h` 倒计时偶发「即将重置」现象与防抖参数（10s / 8%）在长会话中的体感
 
 ## 阻塞与待确认
@@ -22,6 +23,8 @@
 
 ## 最近完成
 
+- 2026-12-06 03:12：同步 `README.md`／`AGENTS.md`／`ROADMAP.md` 中的 `/aq` 斜杠命令与进度记录，并将 v0.5.0（`bd8a2ea`）与 `/aq` 集成（`cfd9096`）推送至远端 `Swevyn/agy-quota-statusline`
+- 2026-12-06 02:59：完成 `/aq` 斜杠命令 Skill 注册（`skills/aq/SKILL.md` 及 `install.sh` 托管安装／卸载）、交互式终端无参执行 `aq` 直接展示总览，以及 v0.4.0 升级后 `daily_usage` 旧账本基线平滑回填（`cfd9096`）
 - 2026-12-06 02:51：完成 Phase 2（v0.5.0）：新增按日增量统计表 `daily_usage`（跨天精准记增量、防 `/rewind` 扣减、老库无日表自动回退 `sessions` 聚合）、`aq daily` 12 周 ANSI 终端日热力图与峰值汇总、`aq weekly`／`aq monthly` 周期双色细轨趋势表与模型家族占比拆解，全命令支持中英双语、`--demo` 与 `--json`
 - 2026-12-06 02:48：推送 v0.4.0（`c9d7a43..15afeb6`）至远端 `Swevyn/agy-quota-statusline`
 - 2026-12-06 02:40：完成 Phase 1（v0.4.0）：新增零依赖标准库 SQLite 本地会话账本（3 秒节流落盘、`/rewind` 峰值保护、仅存末级目录名脱敏）、状态栏宽屏 `cache %` 与异常烧钱 `[!]` 红警（超阈值或 2 分钟短时骤增）、`status` 与 `sessions` CLI 子命令及 `install.sh` 托管 `aq` 短别名
@@ -35,6 +38,7 @@
 
 ## 最近验证
 
+- 2026-12-06 03:10：推送前复验全量测试 `python3 -m unittest discover -s tests -v`（30/30 通过）、`bash -n install.sh` 通过，核对本机已部署 `~/.local/bin/agy-quota-statusline` 及 `~/.gemini/config/skills/aq/SKILL.md` 与仓库零差异，并完成 `git diff --check` 检查。
 - 2026-12-06 02:51：运行 `python3 -m unittest discover -s tests -v`（30/30 通过，含跨天增量记账与防 `/rewind` 扣减、旧库无 `daily_usage` 自动回退 `sessions` 聚合、`daily`/`weekly`/`monthly` 中英文及 `--json`/`--model`/`--weeks`/`--limit` 正常与异常退出码 2 验证）、`bash -n install.sh` 及本机 `aq daily/weekly/monthly --demo` 渲染验收，并完成本地 `~/.local/bin/agy-quota-statusline` 部署。
 - 2026-12-06 02:40：运行 `python3 -m unittest discover -s tests -v`（27/27 通过，含缓存命中率、烧钱绝对阈值与短时骤增预警、SQLite 节流与 `/rewind` 保护、不可写 DB 静默兜底、`status`/`sessions` 子命令筛选与异常码及 `aq` 软链安装卸载保护）、`bash -n install.sh`、中英文 `--demo` 实测及 20 次冷启动延迟压测（均值 ~91 ms，远低于 300 ms 刷新周期），并完成本地 `~/.local/bin/agy-quota-statusline` 与 `aq` 别名部署验收。
 - 2026-12-06 02:19：运行 `python3 -m unittest discover -s tests -v`（22/22 通过，含上报成本优先、目录价兜底、极小/高额分档着色与 36--140 列宽度降级测试）与 `bash -n install.sh`，抓取实机 `Google AI Pro` 载荷（`cost: null`）完成 6 档宽度真实渲染验收并部署至 `~/.local/bin/agy-quota-statusline`。
