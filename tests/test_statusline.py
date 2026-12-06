@@ -808,7 +808,9 @@ class LedgerCacheBurnAndCliTests(unittest.TestCase):
             text=True, capture_output=True, env={**env, "AGY_STATUSLINE_LANG": "en"}, timeout=5,
         )
         self.assertEqual(res_demo_en.returncode, 0)
-        self.assertIn("mobile-android", strip_ansi(res_demo_en.stdout))
+        plain_demo_en = strip_ansi(res_demo_en.stdout)
+        self.assertIn("Fix payment retry", plain_demo_en)
+        self.assertIn("#demo-p", plain_demo_en)
 
         res_bad = subprocess.run(
             [sys.executable, str(SCRIPT), "sessions", "--sort", "invalid_key"],
@@ -933,15 +935,18 @@ class SidebarAndSplitTests(unittest.TestCase):
         self._prev_state = os.environ.get("AGY_STATUSLINE_STATE_DIR")
         self._prev_db = os.environ.get("AGY_STATUSLINE_DB_PATH")
         self._prev_lang = os.environ.get("AGY_STATUSLINE_LANG")
+        self._prev_conv_db = os.environ.get("AGY_CONVERSATIONS_DB_PATH")
         os.environ["AGY_STATUSLINE_STATE_DIR"] = self._tmp.name
         os.environ["AGY_STATUSLINE_DB_PATH"] = str(Path(self._tmp.name) / "usage.db")
         os.environ["AGY_STATUSLINE_LANG"] = "zh"
+        os.environ["AGY_CONVERSATIONS_DB_PATH"] = "off"
 
     def tearDown(self):
         for key, prev in (
             ("AGY_STATUSLINE_STATE_DIR", self._prev_state),
             ("AGY_STATUSLINE_DB_PATH", self._prev_db),
             ("AGY_STATUSLINE_LANG", self._prev_lang),
+            ("AGY_CONVERSATIONS_DB_PATH", self._prev_conv_db),
         ):
             if prev is None:
                 os.environ.pop(key, None)
@@ -1069,6 +1074,7 @@ class SidebarAndSplitTests(unittest.TestCase):
         iterm_argv = SL.build_split_invocation("iterm2", cmd)
         self.assertEqual(iterm_argv[0], "osascript")
         self.assertIn("com.googlecode.iterm2", iterm_argv[2])
+        self.assertIn("-lc", iterm_argv[2])
         self.assertIn("select srcSession", iterm_argv[2])
         ghostty_argv = SL.build_split_invocation("ghostty", cmd)
         self.assertIn("com.mitchellh.ghostty", ghostty_argv[2])
@@ -1112,6 +1118,136 @@ class SidebarAndSplitTests(unittest.TestCase):
         r3 = subprocess.run([sys.executable, str(SCRIPT), "zzzzz999"], text=True, capture_output=True, env=env, timeout=5)
         self.assertEqual(r3.returncode, 2)
         self.assertNotIn("Did you mean", r3.stderr)
+
+    def test_conversation_title_resolution_and_short_id_fallback(self):
+        import sqlite3
+
+        # 构造模拟的 agy conversation_summaries.db，验证 title 优先、preview 回退与缺失时回退 project #short_id
+        conv_db = Path(self._tmp.name) / "conversation_summaries.db"
+        conn = sqlite3.connect(conv_db)
+        try:
+            conn.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('cid-aaa111', '公众号选题策划', '第一句')"
+            )
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('cid-bbb222', '', '排查抖音发布脚本报错\n第二行')"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        os.environ["AGY_CONVERSATIONS_DB_PATH"] = str(conv_db)
+        base_ts = 1_780_000_000.0
+        for cid, delta in (("cid-aaa111", 0), ("cid-bbb222", 10), ("cid-ccc333", 20)):
+            SL.render_statusline(
+                {
+                    "conversation_id": cid,
+                    "workspace": {"project_dir": "/Users/demo/haoshiwei"},
+                    "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+                    "context_window": {"used_percentage": 12.0, "total_input_tokens": 20000, "total_output_tokens": 1000},
+                },
+                now_ts=base_ts + delta,
+                speed_override=(None, False),
+            )
+
+        rows = {r["conversation_id"]: r for r in SL.load_ledger_rows()}
+        self.assertEqual(rows["cid-aaa111"]["title"], "公众号选题策划")
+        self.assertEqual(rows["cid-bbb222"]["title"], "排查抖音发布脚本报错 第二行")
+        self.assertEqual(rows["cid-ccc333"]["title"], "")
+
+        snap = SL.load_sidebar_snapshot(now_ts=base_ts + 30.0)
+        frame = strip_ansi(SL.render_sidebar_frame(snap, width=48, height=28, en=False))
+        self.assertIn("公众号选题策划", frame)
+        self.assertIn("排查抖音发布脚本报错", frame)
+        self.assertIn("haoshiwei #cid-cc", frame)
+        self.assertIn("#cid-aa", frame)
+        for line in frame.splitlines():
+            self.assertLessEqual(SL.visible_width(line), 48, msg=line)
+
+        # 模拟 summaries DB 瞬时损坏或锁定：进程内缓存保活不丢失既有标题
+        conv_db.write_bytes(b"corrupted-during-wal-checkpoint")
+        cached_titles = SL.load_agy_conversation_titles(["cid-aaa111", "cid-bbb222"])
+        self.assertEqual(cached_titles["cid-aaa111"], "公众号选题策划")
+        self.assertEqual(cached_titles["cid-bbb222"], "排查抖音发布脚本报错 第二行")
+
+    def test_sidebar_mouse_keyboard_parser_and_hit_map(self):
+        # 1. SGR 左键按下触发 click，松开(m)忽略；滚轮与方向键正确解析；不完整序列留存残余缓冲
+        events, rem = SL.parse_sidebar_input_events(b"\x1b[<0;12;15M\x1b[<0;12;15m\x1b[<64;5;5M\x1b[B\r3q")
+        self.assertEqual(rem, b"")
+        self.assertEqual(
+            events,
+            [("click", 15), ("up", None), ("down", None), ("open_selected", None), ("open_index", 2), ("quit", None)],
+        )
+
+        # 拆包缓冲测试
+        ev1, rem1 = SL.parse_sidebar_input_events(b"\x1b[<0;10;")
+        self.assertEqual(ev1, [])
+        self.assertEqual(rem1, b"\x1b[<0;10;")
+        ev2, rem2 = SL.parse_sidebar_input_events(rem1 + b"18M")
+        self.assertEqual(ev2, [("click", 18)])
+        self.assertEqual(rem2, b"")
+
+        # 2. 渲染布局 hit_map 每张卡片两行精确映射到对应索引，选中项高亮 `▸`
+        snap = SL.demo_sidebar_snapshot(now_ts=1_780_000_000.0)
+        frame, hit_map, shown = SL.render_sidebar_frame_with_layout(
+            snap, width=46, height=28, en=False, demo=True, selected_idx=1, notice="✓ 已切换至测试会话"
+        )
+        self.assertEqual(len(shown), 3)
+        self.assertEqual(len(hit_map), 6)  # 3 张卡片 x 2 行
+        rows_for_idx1 = sorted(r for r, idx in hit_map.items() if idx == 1)
+        self.assertEqual(len(rows_for_idx1), 2)
+        self.assertEqual(rows_for_idx1[1] - rows_for_idx1[0], 1)
+        plain_lines = [strip_ansi(l) for l in frame.splitlines()]
+        self.assertIn("▸", plain_lines[rows_for_idx1[0] - 1])
+        self.assertIn("✓ 已切换至测试会话", plain_lines[-1])
+
+    def test_open_session_focus_vs_resume_and_cli_open(self):
+        fake_which = lambda name: f"/usr/bin/{name}"
+        # 1. 运行中会话（有 live_tty）在 iTerm2 / tmux 走 focus 路径
+        ok_f, kind_f, msg_f = SL.open_session_in_terminal(
+            "12dd2641-demo",
+            title="Live Chat",
+            dry_run=True,
+            env={"ITERM_SESSION_ID": "w0t0p0"},
+            platform="darwin",
+            which_fn=fake_which,
+            live_tty="/dev/ttys004",
+        )
+        self.assertTrue(ok_f)
+        self.assertEqual(kind_f, "dry_run")
+        self.assertIn("[focus:iterm2:/dev/ttys004]", msg_f)
+
+        # 2. 已关闭会话（无 live_tty）走 resume 路径并带 workspace + agy --resume
+        ok_r, kind_r, msg_r = SL.open_session_in_terminal(
+            "f53eba9b-demo",
+            title="Old Chat",
+            dry_run=True,
+            env={"TMUX_PANE": "%2"},
+            platform="darwin",
+            which_fn=fake_which,
+            live_tty="",
+            workspace_dir="/tmp/my proj",
+            agy_bin="/opt/bin/agy",
+        )
+        self.assertTrue(ok_r)
+        self.assertIn("[resume:tmux]", msg_r)
+        self.assertIn("cd '/tmp/my proj' && /opt/bin/agy --resume f53eba9b-demo", msg_r)
+
+        # 3. resolve_session_by_query 支持 ID 前缀、带 # 前缀与标题关键字
+        demo_rows = SL.demo_ledger_rows()
+        self.assertEqual(SL.resolve_session_by_query("#demo-compose", demo_rows)["conversation_id"], "demo-compose-nav-02")
+        self.assertEqual(SL.resolve_session_by_query("SQLite", demo_rows)["conversation_id"], "demo-statusline-v04")
+        self.assertIsNone(SL.resolve_session_by_query("not-found-999", demo_rows))
+
+        # 4. CLI `open` 缺少参数返回 2，未匹配返回 1
+        env = os.environ.copy()
+        r_empty = subprocess.run([sys.executable, str(SCRIPT), "open"], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(r_empty.returncode, 2)
+        r_miss = subprocess.run([sys.executable, str(SCRIPT), "open", "no-such-id"], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(r_miss.returncode, 1)
 
 
 class DoctorBudgetAndExportTests(unittest.TestCase):

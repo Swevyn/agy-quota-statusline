@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已完成 v0.6.1（`aq doctor` 一键自检、日／周预算红线守护与 `aq export` CSV/JSON 导出）开发、全量验证、本地部署并同步至远端 `Swevyn/agy-quota-statusline`，等待确认是否启动 Phase 4（v0.7.0 跨 Agent 只读 Adapter）。
+已完成 v0.6.2（只读解析 `agy` 真实会话标题与短 ID、侧边栏鼠标点击／键盘直跳或恢复对应会话、`aq open` 子命令，以及 iTerm2 登录 shell / `write text` 与 WAL 标题缓存保活修复）开发、全量验证、本地部署并推送至远端 `Swevyn/agy-quota-statusline`，等待确认是否启动 Phase 4（v0.7.0 跨 Agent 只读 Adapter）。
 
 ## 进行中
 
@@ -21,6 +21,9 @@
 
 ## 最近完成
 
+- 2026-12-06 22:50：修复 v0.6.2 两项实机缺陷：iTerm2 恢复历史会话改用交互式新建 Tab + `write text` 且 `--split` 用登录 `zsh -lc` 包裹（解决 `execvp("cd")` 闪退弹窗与极简 `PATH` 找不到 `agy` / Homebrew Python 问题）；`conversation_summaries.db` 改为 `query_only` + `busy_timeout=1500` + `immutable=1` 回退、进程内 `_TITLE_CACHE` 保活与 `transcript.jsonl` 首句兜底，杜绝 WAL 并发写锁导致标题闪退
+- 2026-12-06 22:22：完成 v0.6.2 会话识别与点击跳转升级：按需只读查询 `conversation_summaries.db` 补齐 `aq sidebar`/`sessions`/`status`/`export` 真实会话标题与短 ID；为 `aq sidebar` 接入 SGR 鼠标点击、滚轮、`↑↓`/回车/数字键交互，点击运行中会话通过 `presence/*.lock` 定位 TTY 直接切焦点至原 iTerm2／tmux 标签页，点击历史会话自动在原工作目录新开标签页 `agy --resume` 恢复，并新增独立子命令 `aq open`
+- 2026-12-06 22:02：提交并推送 v0.6.1（`a7ee1d3`）至远端 `Swevyn/agy-quota-statusline`
 - 2026-12-06 11:43：完成 v0.6.1 运维与预算守护：新增 `aq doctor` 只读全链路自检（覆盖 Python、脚本／`aq`、settings.json、Skills、SQLite 账本、分屏后端、预算与 3 次冷启动延迟压测）、`AGY_STATUSLINE_DAILY_BUDGET_USD`／`AGY_STATUSLINE_WEEKLY_BUDGET_USD` 日／周预算进度条与 60s 缓存超支红警联动、以及 `aq export`（CSV/JSON、`sessions`/`daily`、`--days`/`--model` 与原子写文件）
 - 2026-12-06 11:39：提交并推送 Phase 3（v0.6.0，`a17fd28`）至远端 `Swevyn/agy-quota-statusline`，验证 GitHub Raw `skills/aq-sidebar/SKILL.md` 返回 HTTP 200
 - 2026-12-06 03:22：完成 Phase 3（v0.6.0）：新增纯标准库实时监控侧边栏 `aq sidebar`（支持 ANSI 备用屏零闪烁刷新、`--once`、`--demo`、`--json`、`--session` 单会话聚焦、32--50 列严格防折行与中英文双语）、`aq sidebar --split` 一键右侧 1/3 分屏（支持 tmux / iTerm2 / Ghostty 保持原焦点及 `--dry-run`）、`/aq-sidebar` 斜杠命令 Skill 托管安装／卸载，以及基于 `difflib` 的子命令拼写纠错提示
@@ -39,6 +42,7 @@
 
 ## 最近验证
 
+- 2026-12-06 22:22：运行 `python3 -m unittest discover -s tests -v`（41/41 通过，新增 `conversation_summaries.db` 标题／preview 回退与短 ID 兜底、SGR 鼠标点击／滚轮／方向键与拆包解析、`hit_map` 行号精确命中、活跃 TTY focus 与历史 `agy --resume` 双路径及 `aq open` 参数校验测试），实机验证 `aq open 12dd26/公众号/f53eba --dry-run` 精确分流至 iTerm2 focus 与 resume，并完成本机 `--stack` 部署。
 - 2026-12-06 11:43：运行 `python3 -m unittest discover -s tests -v`（38/38 通过，新增 `doctor` 沙箱健康与损坏检测、日／周预算跨 `status`/`sidebar`/单行状态栏超支红警联动、`export` CSV/JSON 与原子落盘及异常码 2 测试）、`bash -n install.sh`、`git diff --check` 及本机 `--stack` 部署后实机 `aq doctor` 全 8 项 `[OK]` 验收（冷启动均值 ~63.9 ms）。
 - 2026-12-06 03:22：运行 `python3 -m unittest discover -s tests -v`（35/35 通过，含侧边栏 30--80 列宽度防折行与中文 `5h`/`周` 垂直对齐、账本与实时 state 融合、单会话聚焦、`--once`/`--demo`/`--json` 与非法参数退出码 2、`tmux`/`iTerm2`/`Ghostty` 分屏检测与 `--dry-run`、子命令拼写纠错及 `install.sh` 双 Skill 沙箱安装卸载）、`bash -n install.sh`、20 次冷启动延迟压测（均值 ~106.7 ms）及本机部署实测。
 - 2026-12-06 03:10：推送前复验全量测试 `python3 -m unittest discover -s tests -v`（30/30 通过）、`bash -n install.sh` 通过，核对本机已部署 `~/.local/bin/agy-quota-statusline` 及 `~/.gemini/config/skills/aq/SKILL.md` 与仓库零差异，并完成 `git diff --check` 检查。

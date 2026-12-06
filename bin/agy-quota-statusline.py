@@ -15,6 +15,7 @@
 - weekly   [--limit N] [--model STR] [--demo] [--json]
 - monthly  [--limit N] [--model STR] [--demo] [--json]
 - sidebar  [--split] [--once] [--interval SEC] [--session ID] [--model STR] [--limit N] [--width N] [--height N] [--demo] [--json]
+- open     <SESSION_ID|TITLE> [--dry-run]
 - doctor   [--no-bench] [--json]
 - export   [--format csv|json] [--table sessions|daily] [--days N] [--model STR] [--output FILE] [--demo]
 - --demo / --version / --help
@@ -42,7 +43,7 @@ import time
 import unicodedata
 from typing import Any
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -1630,6 +1631,7 @@ def demo_ledger_rows(now_ts: float | None = None) -> list[dict[str, Any]]:
     return [
         {
             "conversation_id": "demo-payment-retry-01",
+            "title": "Fix payment retry loop",
             "agent": "agy",
             "project": "mobile-android",
             "model_id": "claude-opus-5-5",
@@ -1650,6 +1652,7 @@ def demo_ledger_rows(now_ts: float | None = None) -> list[dict[str, Any]]:
         },
         {
             "conversation_id": "demo-compose-nav-02",
+            "title": "Compose navigation refactor",
             "agent": "agy",
             "project": "mobile-android",
             "model_id": "gemini-4-neon-high",
@@ -1670,6 +1673,7 @@ def demo_ledger_rows(now_ts: float | None = None) -> list[dict[str, Any]]:
         },
         {
             "conversation_id": "demo-statusline-v04",
+            "title": "Statusline SQLite ledger",
             "agent": "agy",
             "project": "agy-quota-statusline",
             "model_id": "gemini-4-neon-high",
@@ -1691,6 +1695,144 @@ def demo_ledger_rows(now_ts: float | None = None) -> list[dict[str, Any]]:
     ]
 
 
+def agy_conversations_db_path() -> str | None:
+    """解析 agy 官方会话摘要数据库路径（只读）；设为 off 可关闭标题回查。"""
+    custom = os.environ.get("AGY_CONVERSATIONS_DB_PATH")
+    if custom is not None:
+        cleaned = custom.strip()
+        if not cleaned or cleaned.lower() in ("off", "none", "0", "false"):
+            return None
+        return os.path.expanduser(cleaned)
+    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "conversation_summaries.db")
+
+
+def _clean_session_title(raw: Any, max_chars: int = 80) -> str:
+    if not isinstance(raw, str):
+        return ""
+    compact = " ".join(raw.replace("\r", " ").replace("\n", " ").split()).strip()
+    if not compact:
+        return ""
+    if len(compact) > max_chars:
+        return compact[: max_chars - 1].rstrip() + "…"
+    return compact
+
+
+_TITLE_CACHE: dict[str, dict[str, str]] = {}
+
+
+def _load_title_from_transcript(conv_id: str) -> str:
+    """当 summaries DB 暂不可用或未入库时，回退读取该会话首条 USER_REQUEST 文本作为标题。"""
+    cid = (conv_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return ""
+    brain_root = os.environ.get("AGY_BRAIN_DIR", "").strip()
+    base = os.path.expanduser(brain_root) if brain_root else os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain")
+    tpath = os.path.join(base, cid, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.isfile(tpath):
+        return ""
+    try:
+        with open(tpath, "r", encoding="utf-8", errors="ignore") as f:
+            for _ in range(12):
+                line = f.readline(8192)
+                if not line:
+                    break
+                if '"USER_INPUT"' not in line:
+                    continue
+                obj = json.loads(line)
+                if obj.get("type") != "USER_INPUT":
+                    continue
+                content = str(obj.get("content") or "")
+                s = content.find("<USER_REQUEST>")
+                e = content.find("</USER_REQUEST>")
+                if s != -1 and e != -1 and e > s:
+                    req = content[s + len("<USER_REQUEST>"):e]
+                    title = _clean_session_title(req, max_chars=60)
+                    if title:
+                        return title
+    except Exception:
+        return ""
+    return ""
+
+
+def load_agy_conversation_titles(
+    conv_ids: list[str],
+    summaries_db_path: str | None = None,
+) -> dict[str, str]:
+    """只读批量查询 agy conversation_summaries.db 中的会话标题，带 WAL 容错、transcript 兜底与进程内缓存防闪退。"""
+    ids = [cid for cid in dict.fromkeys(str(c).strip() for c in conv_ids) if cid]
+    if not ids:
+        return {}
+    path = agy_conversations_db_path() if summaries_db_path is None else summaries_db_path
+    if not path:
+        return {}
+
+    cache_key = os.path.abspath(path)
+    cache = _TITLE_CACHE.setdefault(cache_key, {})
+
+    if os.path.exists(path):
+        import sqlite3
+
+        placeholders = ",".join("?" for _ in ids)
+        sql = f"SELECT conversation_id, title, preview FROM conversation_summaries WHERE conversation_id IN ({placeholders})"
+        rows: list[Any] | None = None
+
+        # 1. 优先用普通连接 + query_only + busy_timeout（兼容 WAL 并发写，不触发只读锁失败）
+        for conn_factory in (
+            lambda: sqlite3.connect(path, timeout=1.5),
+            lambda: sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True, timeout=0.5),
+        ):
+            conn = None
+            try:
+                conn = conn_factory()
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA busy_timeout = 1500")
+                rows = conn.execute(sql, ids).fetchall()
+                break
+            except Exception:
+                rows = None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        if rows:
+            for cid, title, preview in rows:
+                label = _clean_session_title(title) or _clean_session_title(preview)
+                if label:
+                    cache[str(cid)] = label
+
+    out: dict[str, str] = {}
+    for cid in ids:
+        if cid in cache and cache[cid]:
+            out[cid] = cache[cid]
+            continue
+        # 仅在非测试自定义隔离路径（或显式配置 AGY_BRAIN_DIR）时回退 transcript 首句
+        if summaries_db_path is None and not os.environ.get("AGY_CONVERSATIONS_DB_PATH"):
+            fallback = _load_title_from_transcript(cid)
+            if fallback:
+                cache[cid] = fallback
+                out[cid] = fallback
+    return out
+
+
+def format_session_display_name(row: dict[str, Any], include_short_id: bool = False) -> str:
+    """生成人类可区分的会话标识：优先真实会话标题，缺失时回退 项目名 #短ID。"""
+    title = _clean_session_title(row.get("title"))
+    proj = str(row.get("project") or "").strip()
+    cid = str(row.get("conversation_id") or "").strip()
+    short_id = cid[:6] if cid else ""
+
+    if title:
+        if include_short_id and short_id:
+            return f"{title} (#{short_id})"
+        return title
+    if proj and short_id:
+        return f"{proj} #{short_id}"
+    return proj or (f"#{short_id}" if short_id else "-")
+
+
 def load_ledger_rows(db_path: str | None = None) -> list[dict[str, Any]]:
     path = db_path if db_path is not None else db_file_path()
     if not path or not os.path.exists(path):
@@ -1702,11 +1844,21 @@ def load_ledger_rows(db_path: str | None = None) -> list[dict[str, Any]]:
     try:
         _init_ledger_schema(conn)
         cur = conn.execute("SELECT * FROM sessions ORDER BY last_seen DESC")
-        return [dict(r) for r in cur.fetchall()]
+        rows = [dict(r) for r in cur.fetchall()]
     except Exception:
         return []
     finally:
         conn.close()
+
+    # 仅在独立 CLI 查询路径按需只读补充会话标题，绝不影响单行状态栏热路径
+    titles = load_agy_conversation_titles([str(r.get("conversation_id") or "") for r in rows])
+    for r in rows:
+        cid = str(r.get("conversation_id") or "")
+        if cid in titles:
+            r["title"] = titles[cid]
+        else:
+            r.setdefault("title", "")
+    return rows
 
 
 def _filter_rows(
@@ -1761,7 +1913,7 @@ def render_sessions_report(
     hdr = (
         f"{FG_GRAY}"
         + _pad_visible("#", 3) + " "
-        + _pad_visible("SESSION / PROJECT", 24) + " "
+        + _pad_visible("SESSION / TITLE", 28) + " "
         + _pad_visible("MODEL", 16) + " "
         + _pad_visible("TOKENS", 8, "right") + " "
         + _pad_visible("CACHE", 6, "right") + " "
@@ -1769,14 +1921,16 @@ def render_sessions_report(
         + _pad_visible("ACTIVE", 8, "right")
         + f"{RESET}"
     )
-    divider = f"{FG_GRAY}{'─' * 81}{RESET}"
+    divider = f"{FG_GRAY}{'─' * 85}{RESET}"
     lines = [title, divider, hdr, divider]
 
     for idx, r in enumerate(ordered, start=1):
-        proj = str(r.get("project") or "").strip()
-        cid = str(r.get("conversation_id") or "")
-        label = f"{proj} ({cid[:6]})" if proj else cid[:20]
-        label = _truncate_text(label, 24)
+        cid_short = str(r.get("conversation_id") or "").strip()[:6]
+        base_name = format_session_display_name(r, include_short_id=False)
+        if cid_short and f"#{cid_short}" not in base_name:
+            label = f"{_truncate_text(base_name, 20)} #{cid_short}"
+        else:
+            label = _truncate_text(base_name, 28)
 
         m_raw = str(r.get("model_name") or r.get("model_id") or "--")
         m_short = _truncate_text(
@@ -1804,7 +1958,7 @@ def render_sessions_report(
 
         row_line = (
             _pad_visible(rank_str, 3) + " "
-            + _pad_visible(name_col, 24) + " "
+            + _pad_visible(name_col, 28) + " "
             + _pad_visible(f"{FG_CYAN}{m_plain}{RESET}", 16) + " "
             + _pad_visible(tok_str, 8, "right") + " "
             + _pad_visible(cache_str, 6, "right") + " "
@@ -1893,7 +2047,7 @@ def render_status_summary(rows: list[dict[str, Any]], en: bool = False, now_ts: 
     ]
 
     top_cost = _sort_rows(rows, "cost")[0]
-    top_proj = str(top_cost.get("project") or top_cost.get("conversation_id", "")[:12])
+    top_proj = format_session_display_name(top_cost, include_short_id=True)
     top_msg = (
         f"{FG_GRAY}Heaviest session:{RESET} {BOLD}{top_proj}{RESET} "
         f"({format_compact_tokens(int(top_cost.get('total_tokens') or 0))}, {FG_BRIGHT_YELLOW}~${float(top_cost.get('cost_usd') or 0.0):.2f}{RESET})"
@@ -2428,7 +2582,7 @@ def render_period_report(
 # ---------------------------------------------------------------------------
 # Phase 3 (v0.6.0): 纯标准库实时侧边栏 `sidebar`、分屏启动器与子命令拼写纠错
 # ---------------------------------------------------------------------------
-KNOWN_SUBCOMMANDS = ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "doctor", "export", "help")
+KNOWN_SUBCOMMANDS = ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "open", "doctor", "export", "help")
 SIDEBAR_LIVE_TTL_SECONDS = 15.0
 SIDEBAR_RATE_DISPLAY_TTL_SECONDS = 300.0
 
@@ -2761,7 +2915,7 @@ def demo_sidebar_snapshot(
     }
 
 
-def render_sidebar_frame(
+def render_sidebar_frame_with_layout(
     snapshot: dict[str, Any],
     width: int = 42,
     height: int = 30,
@@ -2769,12 +2923,17 @@ def render_sidebar_frame(
     interval: float = 1.0,
     demo: bool = False,
     now_ts: float | None = None,
-) -> str:
-    """渲染单帧纯标准库 ANSI 侧边栏，严格约束每行可见宽度不超过 width。"""
+    selected_idx: int | None = None,
+    notice: str | None = None,
+    notice_is_error: bool = False,
+) -> tuple[str, dict[int, int], list[dict[str, Any]]]:
+    """渲染单帧侧边栏，并返回 (帧文本, 1-based 行号 -> 会话索引映射, 当前展示会话列表)。"""
     w = max(28, min(120, int(width)))
     h = max(14, int(height))
     ts = float(snapshot.get("generated_at") or (time.time() if now_ts is None else now_ts))
     divider = f"{FG_GRAY}{'─' * w}{RESET}"
+    hit_map: dict[int, int] = {}
+    shown_sessions: list[dict[str, Any]] = []
 
     clock = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
     badge = f"{FG_YELLOW}DEMO{RESET} {FG_GRAY}{clock}{RESET}" if demo else f"{FG_GRAY}{clock}{RESET}"
@@ -2880,10 +3039,16 @@ def render_sidebar_frame(
                 else (f"{FG_BRIGHT_CYAN}⚡LIVE{RESET}" if is_live else f"{FG_GRAY}● IDLE{RESET}")
             )
             lines.append(_render_kv_row(f_hdr, st_badge, w))
+            disp_name = format_session_display_name(focused, include_short_id=False)
             proj = str(focused.get("project") or "-")
+            cid_short = str(focused.get("conversation_id") or "")[:6]
             usd = float(focused.get("cost_usd") or 0.0)
             usd_c = FG_BRIGHT_RED if burn else (FG_BRIGHT_YELLOW if usd >= 2.0 else FG_GREEN)
-            lines.append(_render_kv_row(f" {BOLD}{FG_WHITE}{proj}{RESET}", f"{usd_c}~${usd:.2f}{RESET}", w))
+            lines.append(_render_kv_row(f" {BOLD}{FG_WHITE}{disp_name}{RESET}", f"{usd_c}~${usd:.2f}{RESET}", w))
+            if _clean_session_title(focused.get("title")):
+                sub_left = f" {FG_GRAY}{proj}{RESET}"
+                sub_right = f"{FG_GRAY}#{cid_short}{RESET}" if cid_short else ""
+                lines.append(_render_kv_row(sub_left, sub_right, w))
 
             m_short = _compact_model_short(str(focused.get("model_name") or ""), str(focused.get("model_id") or ""))
             rate = focused.get("output_rate")
@@ -2938,24 +3103,31 @@ def render_sidebar_frame(
             )
             lines.append(_truncate_ansi(empty_msg, w))
         else:
-            for r in shown:
+            shown_sessions = list(shown)
+            for idx, r in enumerate(shown_sessions):
+                is_selected = selected_idx is not None and idx == selected_idx
                 burn = bool(r.get("burn_alert"))
                 is_live = bool(r.get("is_live"))
-                if burn:
+                if is_selected:
+                    icon = f"{BOLD}{FG_BRIGHT_CYAN}▸ {RESET}"
+                elif burn:
                     icon = f"{BOLD}{FG_BRIGHT_RED}[!]{RESET}"
                 elif is_live:
                     icon = f"{FG_BRIGHT_CYAN}⚡{RESET}"
                 else:
-                    icon = f"{FG_GRAY}●{RESET}"
+                    icon = f"{FG_GRAY}● {RESET}"
 
-                proj = str(r.get("project") or "-")
+                disp_name = format_session_display_name(r, include_short_id=False)
+                cid_short = str(r.get("conversation_id") or "")[:6]
                 usd = float(r.get("cost_usd") or 0.0)
                 usd_c = FG_BRIGHT_RED if burn else (FG_BRIGHT_YELLOW if usd >= 2.0 else FG_GREEN)
-                row1 = _render_kv_row(f"{icon} {BOLD if is_live else ''}{proj}{RESET}", f"{usd_c}~${usd:.2f}{RESET}", w)
+                name_style = f"{BOLD}{FG_BRIGHT_CYAN}" if is_selected else (BOLD if is_live else "")
+                row1 = _render_kv_row(f"{icon} {name_style}{disp_name}{RESET}", f"{usd_c}~${usd:.2f}{RESET}", w)
 
                 m_short = _compact_model_short(str(r.get("model_name") or ""), str(r.get("model_id") or ""))
                 ctx_pct = float(r.get("ctx_used_pct") or 0.0)
-                meta_left = f"  {FG_MAGENTA}{m_short}{RESET} {FG_GRAY}ctx {ctx_pct:.0f}%{RESET}"
+                id_prefix = f"{FG_GRAY}#{cid_short}{RESET} " if (cid_short and w >= 46) else ""
+                meta_left = f"   {id_prefix}{FG_MAGENTA}{m_short}{RESET} {FG_GRAY}ctx {ctx_pct:.0f}%{RESET}"
                 rate = r.get("output_rate")
                 if isinstance(rate, (int, float)) and rate > 0 and is_live:
                     meta_right = f"{FG_BRIGHT_CYAN}{rate:.0f} t/s{RESET}"
@@ -2967,15 +3139,63 @@ def render_sidebar_frame(
                     else:
                         meta_right = f"{FG_GRAY}{rel}{RESET}"
                 row2 = _render_kv_row(meta_left, meta_right, w)
+                # 1-based 终端行号映射：卡片两行均可点击命中该会话
+                r1_num = len(lines) + 1
                 lines.append(row1)
+                r2_num = len(lines) + 1
                 lines.append(row2)
+                hit_map[r1_num] = idx
+                hit_map[r2_num] = idx
 
     lines.append(divider)
-    int_str = f"{interval:g}s"
-    foot_left = f"{FG_GRAY}{'q quit · r refresh · ' if en else 'q 退出 · r 刷新 · '}{int_str}{RESET}"
-    foot_right = f"{FG_GRAY}v{__version__}{RESET}"
-    lines.append(_render_kv_row(foot_left, foot_right, w))
-    return "\n".join(lines)
+    if notice:
+        n_col = FG_BRIGHT_RED if notice_is_error else FG_GREEN
+        lines.append(_truncate_ansi(f"{n_col}{notice}{RESET}", w))
+    else:
+        int_str = f"{interval:g}s"
+        if w >= 42:
+            foot_left = (
+                f"{FG_GRAY}Click/Enter open · r · q ({int_str}){RESET}"
+                if en
+                else f"{FG_GRAY}点击/回车打开 · r 刷新 · q 退出{RESET}"
+            )
+        else:
+            foot_left = (
+                f"{FG_GRAY}Click open · q quit{RESET}"
+                if en
+                else f"{FG_GRAY}点击打开 · q 退出{RESET}"
+            )
+        foot_right = f"{FG_GRAY}v{__version__}{RESET}"
+        lines.append(_render_kv_row(foot_left, foot_right, w))
+    return "\n".join(lines), hit_map, shown_sessions
+
+
+def render_sidebar_frame(
+    snapshot: dict[str, Any],
+    width: int = 42,
+    height: int = 30,
+    en: bool = False,
+    interval: float = 1.0,
+    demo: bool = False,
+    now_ts: float | None = None,
+    selected_idx: int | None = None,
+    notice: str | None = None,
+    notice_is_error: bool = False,
+) -> str:
+    """渲染单帧纯标准库 ANSI 侧边栏，严格约束每行可见宽度不超过 width。"""
+    frame, _, _ = render_sidebar_frame_with_layout(
+        snapshot,
+        width=width,
+        height=height,
+        en=en,
+        interval=interval,
+        demo=demo,
+        now_ts=now_ts,
+        selected_idx=selected_idx,
+        notice=notice,
+        notice_is_error=notice_is_error,
+    )
+    return frame
 
 
 def _applescript_escape(text: str) -> str:
@@ -3034,7 +3254,12 @@ def build_split_invocation(backend: str, launch_cmd: str) -> list[str]:
         return ["tmux", "split-window", "-h", "-p", "33", "-d", launch_cmd]
 
     if backend == "iterm2":
-        escaped = _applescript_escape(launch_cmd)
+        import shlex
+
+        # iTerm2 的 `command` 参数直接 execvp 不经 shell 解析且 PATH 极简；用登录 zsh 包裹保证加载完整 PATH 与 Homebrew Python
+        shell_bin = "/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh"
+        shell_cmd = f"{shell_bin} -lc {shlex.quote('exec ' + launch_cmd)}"
+        escaped = _applescript_escape(shell_cmd)
         script = (
             'tell application id "com.googlecode.iterm2"\n'
             "  tell current window\n"
@@ -3138,6 +3363,385 @@ def launch_sidebar_split(
     return 0
 
 
+SGR_MOUSE_RE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+
+
+def agy_presence_dir() -> str:
+    custom = os.environ.get("AGY_PRESENCE_DIR", "").strip()
+    if custom:
+        return os.path.expanduser(custom)
+    return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli", "presence")
+
+
+def find_live_session_tty(conv_id: str, presence_dir: str | None = None) -> str | None:
+    """通过 agy presence/*.lock 持锁进程定位正在运行该会话的终端 TTY（如 /dev/ttys001）。"""
+    import shutil
+    import subprocess
+
+    cid = (conv_id or "").strip()
+    if not cid:
+        return None
+    pdir = agy_presence_dir() if presence_dir is None else presence_dir
+    lock_path = os.path.join(pdir, f"{cid}.lock")
+    if not os.path.exists(lock_path) or not shutil.which("lsof"):
+        return None
+
+    try:
+        r_lsof = subprocess.run(["lsof", "-t", lock_path], text=True, capture_output=True, timeout=1.5)
+        if r_lsof.returncode != 0:
+            return None
+        pids = [line.strip() for line in r_lsof.stdout.splitlines() if line.strip().isdigit()]
+    except Exception:
+        return None
+
+    for pid in pids:
+        try:
+            r_ps = subprocess.run(["ps", "-o", "tty=", "-p", pid], text=True, capture_output=True, timeout=1.5)
+            tty_name = (r_ps.stdout or "").strip()
+            if tty_name and tty_name not in ("?", "??"):
+                return tty_name if tty_name.startswith("/dev/") else f"/dev/{tty_name}"
+        except Exception:
+            continue
+    return None
+
+
+def load_agy_conversation_workspace(
+    conv_id: str,
+    summaries_db_path: str | None = None,
+) -> str | None:
+    """从 agy conversation_summaries.db 只读解析会话原始工作目录，不存在时返回 None。"""
+    cid = (conv_id or "").strip()
+    if not cid:
+        return None
+    path = agy_conversations_db_path() if summaries_db_path is None else summaries_db_path
+    if not path or not os.path.exists(path):
+        return None
+
+    import sqlite3
+    import urllib.parse
+
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.3)
+    except Exception:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ? LIMIT 1",
+            (cid,),
+        ).fetchone()
+        if not row or not row[0]:
+            return None
+        uris = json.loads(row[0]) if isinstance(row[0], str) else []
+        if not isinstance(uris, list):
+            return None
+        for u in uris:
+            if not isinstance(u, str):
+                continue
+            parsed = urllib.parse.urlparse(u)
+            fs_path = urllib.parse.unquote(parsed.path) if parsed.scheme == "file" else u
+            if fs_path and os.path.isdir(fs_path):
+                return fs_path
+    except Exception:
+        return None
+    finally:
+        conn.close()
+    return None
+
+
+def _resolve_agy_binary(agy_bin: str | None = None) -> str:
+    import shutil
+
+    if agy_bin:
+        return agy_bin
+    found = shutil.which("agy")
+    if found:
+        return found
+    for candidate in (
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        os.path.expanduser("~/.local/bin/agy"),
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return "agy"
+
+
+def build_resume_command(
+    conv_id: str,
+    workspace_dir: str | None = None,
+    agy_bin: str | None = None,
+) -> str:
+    """构造安全的 agy --resume 恢复命令。"""
+    import shlex
+
+    exe = _resolve_agy_binary(agy_bin)
+    cmd = f"{shlex.quote(exe)} --resume {shlex.quote(conv_id)}"
+    if workspace_dir:
+        return f"cd {shlex.quote(workspace_dir)} && {cmd}"
+    return cmd
+
+
+def resolve_session_by_query(query: str, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """按会话 ID 精确／前缀或标题子串查找单条会话（去掉前导 #）。"""
+    needle = (query or "").strip().lstrip("#").lower()
+    if not needle:
+        return None
+    for r in rows:
+        cid = str(r.get("conversation_id") or "").lower()
+        if cid == needle:
+            return r
+    for r in rows:
+        cid = str(r.get("conversation_id") or "").lower()
+        if cid.startswith(needle):
+            return r
+    for r in rows:
+        title = _clean_session_title(r.get("title")).lower()
+        if title and needle in title:
+            return r
+    for r in rows:
+        cid = str(r.get("conversation_id") or "").lower()
+        if needle in cid:
+            return r
+    return None
+
+
+def _detect_open_backend(
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+    which_fn: Any = None,
+) -> str:
+    import shutil
+
+    backend = detect_split_backend(env=env, platform=platform, which_fn=which_fn)
+    if backend != "unsupported":
+        return backend
+    plat = sys.platform if platform is None else platform
+    which = shutil.which if which_fn is None else which_fn
+    if plat == "darwin" and which("osascript"):
+        return "terminal"
+    return "unsupported"
+
+
+def open_session_in_terminal(
+    conv_id: str,
+    title: str = "",
+    dry_run: bool = False,
+    en: bool = False,
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+    which_fn: Any = None,
+    live_tty: str | None = None,
+    workspace_dir: str | None = None,
+    agy_bin: str | None = None,
+) -> tuple[bool, str, str]:
+    """跳转到运行中的对应会话窗口，若会话已关闭则在新标签页中 agy --resume 恢复。
+
+    返回 (成功与否, 动作类型 focused|resumed|dry_run|error, 简短状态消息)。
+    """
+    import subprocess
+
+    cid = (conv_id or "").strip()
+    if not cid:
+        return False, "error", ("Empty conversation ID" if en else "无效的会话 ID")
+
+    short_label = _truncate_text(title or f"#{cid[:6]}", 24)
+    tty_path = find_live_session_tty(cid) if live_tty is None else (live_tty or None)
+    ws_dir = workspace_dir if workspace_dir is not None else (load_agy_conversation_workspace(cid) or os.path.expanduser("~"))
+    resume_cmd = build_resume_command(cid, workspace_dir=ws_dir, agy_bin=agy_bin)
+    backend = _detect_open_backend(env=env, platform=platform, which_fn=which_fn)
+
+    if dry_run:
+        if tty_path and backend in ("tmux", "iterm2"):
+            return True, "dry_run", f"[focus:{backend}:{tty_path}] {short_label}"
+        return True, "dry_run", f"[resume:{backend}] {resume_cmd}"
+
+    # 1. 优先尝试直接切焦点到正在运行该会话的终端 Tab / Pane
+    if tty_path:
+        tty_short = os.path.basename(tty_path)
+        if backend == "tmux":
+            try:
+                lst = subprocess.run(
+                    ["tmux", "list-panes", "-a", "-F", "#{pane_tty}\t#{session_id}\t#{window_id}\t#{pane_id}"],
+                    text=True, capture_output=True, timeout=3,
+                )
+                if lst.returncode == 0:
+                    for line in lst.stdout.splitlines():
+                        parts = line.split("\t")
+                        if len(parts) == 4 and parts[0] == tty_path:
+                            _, sess_id, win_id, pane_id = parts
+                            subprocess.run(["tmux", "switch-client", "-t", sess_id], capture_output=True, timeout=2)
+                            subprocess.run(["tmux", "select-window", "-t", win_id], capture_output=True, timeout=2)
+                            subprocess.run(["tmux", "select-pane", "-t", pane_id], capture_output=True, timeout=2)
+                            msg = (
+                                f"✓ Focused {short_label} ({tty_short})"
+                                if en
+                                else f"✓ 已切换至 {short_label} ({tty_short})"
+                            )
+                            return True, "focused", msg
+            except Exception:
+                pass
+
+        elif backend == "iterm2":
+            esc_tty = _applescript_escape(tty_path)
+            focus_script = (
+                'tell application id "com.googlecode.iterm2"\n'
+                "  repeat with w in windows\n"
+                "    repeat with t in tabs of w\n"
+                "      repeat with s in sessions of t\n"
+                f'        if (tty of s) is "{esc_tty}" then\n'
+                "          select t\n"
+                "          select s\n"
+                "          select w\n"
+                "          activate\n"
+                '          return "FOUND"\n'
+                "        end if\n"
+                "      end repeat\n"
+                "    end repeat\n"
+                "  end repeat\n"
+                '  return "NOT_FOUND"\n'
+                "end tell"
+            )
+            try:
+                res = subprocess.run(["osascript", "-e", focus_script], text=True, capture_output=True, timeout=5)
+                if res.returncode == 0 and "FOUND" in (res.stdout or ""):
+                    msg = (
+                        f"✓ Focused {short_label} ({tty_short})"
+                        if en
+                        else f"✓ 已切换至 {short_label} ({tty_short})"
+                    )
+                    return True, "focused", msg
+            except Exception:
+                pass
+
+    # 2. 会话未运行（或未在当前终端实例中找到）：在新标签页／新窗口恢复历史会话
+    if backend == "tmux":
+        import shutil
+
+        exe = agy_bin or shutil.which("agy") or "agy"
+        argv = ["tmux", "new-window", "-c", ws_dir, exe, "--resume", cid]
+    elif backend == "iterm2":
+        # 使用交互式默认 Profile 新建 Tab 再 write text：自动加载 .zshrc/PATH，避免 iTerm2 `command` 直接 execvp("cd") 导致闪退弹窗
+        esc_cmd = _applescript_escape(resume_cmd)
+        script = (
+            'tell application id "com.googlecode.iterm2"\n'
+            "  if (count of windows) is 0 then\n"
+            "    set newWin to (create window with default profile)\n"
+            "    set targetSess to current session of newWin\n"
+            "  else\n"
+            "    tell current window\n"
+            "      set newTab to (create tab with default profile)\n"
+            "      set targetSess to current session of newTab\n"
+            "    end tell\n"
+            "  end if\n"
+            f'  tell targetSess to write text "{esc_cmd}"\n'
+            "  activate\n"
+            "end tell"
+        )
+        argv = ["osascript", "-e", script]
+    elif backend == "ghostty":
+        esc_cmd = _applescript_escape(resume_cmd)
+        script = (
+            'tell application id "com.mitchellh.ghostty"\n'
+            "  set cfg to new surface configuration\n"
+            f'  set initial input of cfg to "{esc_cmd}\\n"\n'
+            "  new tab in front window with configuration cfg\n"
+            "  activate\n"
+            "end tell"
+        )
+        argv = ["osascript", "-e", script]
+    elif backend == "terminal":
+        esc_cmd = _applescript_escape(resume_cmd)
+        script = (
+            'tell application "Terminal"\n'
+            f'  do script "{esc_cmd}"\n'
+            "  activate\n"
+            "end tell"
+        )
+        argv = ["osascript", "-e", script]
+    else:
+        return False, "error", f"{'Run manually' if en else '请手动运行'}: {resume_cmd}"
+
+    try:
+        res = subprocess.run(argv, text=True, capture_output=True, timeout=6)
+    except Exception as exc:
+        return False, "error", f"{'Open failed' if en else '打开失败'}: {exc}"
+
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "error").strip().splitlines()[0]
+        return False, "error", f"{'Open failed' if en else '打开失败'}: {err}"
+
+    msg = (
+        f"✓ Resumed {short_label} in new tab"
+        if en
+        else f"✓ 已在新标签恢复 {short_label}"
+    )
+    return True, "resumed", msg
+
+
+def parse_sidebar_input_events(buf: bytes) -> tuple[list[tuple[str, Any]], bytes]:
+    """解析终端原始字节流中的 SGR 鼠标点击／滚轮与键盘控制事件。"""
+    events: list[tuple[str, Any]] = []
+    i = 0
+    n = len(buf)
+    while i < n:
+        b = buf[i]
+        if b == 0x1B:
+            # 1. SGR 鼠标事件：\x1b[<btn;col;rowM 或 m
+            if i + 2 < n and buf[i + 1:i + 3] == b"[<":
+                m = SGR_MOUSE_RE.match(buf[i:])
+                if m:
+                    btn = int(m.group(1))
+                    row = int(m.group(3))
+                    suffix = m.group(4)
+                    if suffix == b"M":
+                        if btn == 0:
+                            events.append(("click", row))
+                        elif btn == 64:
+                            events.append(("up", None))
+                        elif btn == 65:
+                            events.append(("down", None))
+                    i += m.end()
+                    continue
+                # 序列尚未完整，保留剩余等待下次读取
+                if n - i < 24:
+                    return events, buf[i:]
+                i += 1
+                continue
+            # 2. 方向键：\x1b[A / \x1b[B
+            if i + 2 < n and buf[i + 1:i + 2] == b"[":
+                code = buf[i + 2:i + 3]
+                if code == b"A":
+                    events.append(("up", None))
+                elif code == b"B":
+                    events.append(("down", None))
+                i += 3
+                continue
+            if i + 1 == n:
+                events.append(("quit", None))
+                i += 1
+                continue
+            if i + 2 == n and buf[i + 1:i + 2] == b"[":
+                return events, buf[i:]
+            i += 1
+            continue
+
+        if b in (ord("q"), ord("Q"), 0x03):
+            events.append(("quit", None))
+        elif b in (ord("r"), ord("R")):
+            events.append(("refresh", None))
+        elif b in (ord("k"), ord("K")):
+            events.append(("up", None))
+        elif b in (ord("j"), ord("J")):
+            events.append(("down", None))
+        elif b in (0x0D, 0x0A):
+            events.append(("open_selected", None))
+        elif ord("1") <= b <= ord("9"):
+            events.append(("open_index", b - ord("1")))
+        i += 1
+
+    return events, b""
+
+
 def run_sidebar_loop(
     interval: float = 1.0,
     once: bool = False,
@@ -3149,7 +3753,7 @@ def run_sidebar_loop(
     height_override: int | None = None,
     en: bool = False,
 ) -> int:
-    """运行侧边栏单帧或 ANSI 备用屏实时轮询循环（按 q / Ctrl+C 干净退出，按 r 立即刷新）。"""
+    """运行侧边栏单帧或 ANSI 备用屏实时轮询循环（支持鼠标点击跳转、↑↓回车打开、r 刷新、q 退出）。"""
     import shutil
 
     def _cur_size() -> tuple[int, int]:
@@ -3158,17 +3762,33 @@ def run_sidebar_loop(
         ch = height_override if height_override is not None else tsize.lines
         return max(28, cw), max(14, ch)
 
-    def _build_frame(tick: int) -> str:
+    def _build_frame(
+        tick: int,
+        selected_idx: int | None = None,
+        notice: str | None = None,
+        notice_err: bool = False,
+    ) -> tuple[str, dict[int, int], list[dict[str, Any]]]:
         cw, ch = _cur_size()
         snap = (
             demo_sidebar_snapshot(tick=tick, session_filter=session_filter, model_substr=model_substr, limit=limit)
             if demo
             else load_sidebar_snapshot(session_filter=session_filter, model_substr=model_substr, limit=limit)
         )
-        return render_sidebar_frame(snap, width=cw, height=ch, en=en, interval=interval, demo=demo)
+        return render_sidebar_frame_with_layout(
+            snap,
+            width=cw,
+            height=ch,
+            en=en,
+            interval=interval,
+            demo=demo,
+            selected_idx=selected_idx,
+            notice=notice,
+            notice_is_error=notice_err,
+        )
 
     if once or not sys.stdout.isatty():
-        print(_build_frame(0))
+        frame, _, _ = _build_frame(0)
+        print(frame)
         return 0
 
     import select
@@ -3188,11 +3808,51 @@ def run_sidebar_loop(
         old_termios = None
 
     tick = 0
+    selected_idx: int | None = None
+    notice_text: str | None = None
+    notice_err = False
+    notice_until = 0.0
+    in_buf = b""
+    hit_map: dict[int, int] = {}
+    shown_sessions: list[dict[str, Any]] = []
+
+    def _activate_session(idx: int) -> None:
+        nonlocal selected_idx, notice_text, notice_err, notice_until
+        if idx < 0 or idx >= len(shown_sessions):
+            return
+        selected_idx = idx
+        sess = shown_sessions[idx]
+        cid = str(sess.get("conversation_id") or "")
+        title = format_session_display_name(sess, include_short_id=False)
+        if demo:
+            notice_err = False
+            notice_text = (
+                f"DEMO: would open {title} (#{cid[:6]})"
+                if en
+                else f"演示模式：点击将跳转/恢复 {title} (#{cid[:6]})"
+            )
+            notice_until = time.monotonic() + 3.5
+            return
+        ok, _, msg = open_session_in_terminal(cid, title=title, en=en)
+        notice_err = not ok
+        notice_text = msg
+        notice_until = time.monotonic() + 4.0
+
     try:
-        sys.stdout.write("\033[?1049h\033[?25l")
+        # 进入备用屏、隐藏光标并启用 SGR 鼠标点击／滚轮追踪
+        sys.stdout.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h")
         sys.stdout.flush()
         while True:
-            frame = _build_frame(tick)
+            now_mono = time.monotonic()
+            active_notice = notice_text if (notice_text and now_mono < notice_until) else None
+            if selected_idx is not None and shown_sessions and selected_idx >= len(shown_sessions):
+                selected_idx = len(shown_sessions) - 1
+            frame, hit_map, shown_sessions = _build_frame(
+                tick,
+                selected_idx=selected_idx,
+                notice=active_notice,
+                notice_err=notice_err,
+            )
             lines = frame.split("\n")
             rendered = "\033[H" + "\n".join(line + "\033[K" for line in lines) + "\033[J"
             sys.stdout.write(rendered)
@@ -3200,18 +3860,48 @@ def run_sidebar_loop(
             tick += 1
 
             deadline = time.monotonic() + interval
-            while True:
+            need_redraw = False
+            while not need_redraw:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 if fd is not None:
-                    rlist, _, _ = select.select([fd], [], [], min(0.15, remaining))
+                    rlist, _, _ = select.select([fd], [], [], min(0.12, remaining))
                     if rlist:
-                        ch = os.read(fd, 1)
-                        if ch in (b"q", b"Q", b"\x03", b"\x1b"):
+                        chunk = os.read(fd, 64)
+                        if not chunk:
                             return 0
-                        if ch in (b"r", b"R"):
-                            break
+                        # 孤立 ESC 极短等待 25ms，区分独立按 Esc 与多字节转义序列拆包
+                        if chunk == b"\x1b" and not in_buf:
+                            r2, _, _ = select.select([fd], [], [], 0.025)
+                            if r2:
+                                chunk += os.read(fd, 64)
+                        in_buf += chunk
+                        events, in_buf = parse_sidebar_input_events(in_buf)
+                        for ev, payload in events:
+                            if ev == "quit":
+                                return 0
+                            if ev == "refresh":
+                                need_redraw = True
+                            elif ev == "up" and shown_sessions:
+                                selected_idx = (len(shown_sessions) - 1) if selected_idx is None else max(0, selected_idx - 1)
+                                need_redraw = True
+                            elif ev == "down" and shown_sessions:
+                                selected_idx = 0 if selected_idx is None else min(len(shown_sessions) - 1, selected_idx + 1)
+                                need_redraw = True
+                            elif ev == "click":
+                                target_idx = hit_map.get(int(payload))
+                                if target_idx is not None:
+                                    _activate_session(target_idx)
+                                    need_redraw = True
+                            elif ev == "open_selected" and shown_sessions:
+                                _activate_session(0 if selected_idx is None else selected_idx)
+                                need_redraw = True
+                            elif ev == "open_index":
+                                idx_val = int(payload)
+                                if 0 <= idx_val < len(shown_sessions):
+                                    _activate_session(idx_val)
+                                    need_redraw = True
                 else:
                     time.sleep(min(0.2, remaining))
     except KeyboardInterrupt:
@@ -3224,7 +3914,8 @@ def run_sidebar_loop(
                 termios.tcsetattr(fd, termios.TCSADRAIN, old_termios)
             except Exception:
                 pass
-        sys.stdout.write("\033[?25h\033[?1049l")
+        # 退出时无条件关闭鼠标追踪、恢复光标与原屏幕
+        sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l")
         sys.stdout.flush()
 
 
@@ -3517,7 +4208,7 @@ def build_export_records(
         return fields, out
 
     fields = [
-        "conversation_id", "agent", "project", "model_id", "model_name", "model_family",
+        "conversation_id", "title", "agent", "project", "model_id", "model_name", "model_family",
         "agent_state", "first_seen_iso", "last_seen_iso",
         "input_tokens", "output_tokens", "cache_read_tokens", "cache_create_tokens",
         "total_tokens", "cache_hit_pct", "cost_usd", "cost_estimated", "ctx_used_pct", "burn_alert",
@@ -3532,6 +4223,7 @@ def build_export_records(
         out_s.append(
             {
                 "conversation_id": str(r.get("conversation_id") or ""),
+                "title": _clean_session_title(r.get("title")),
                 "agent": str(r.get("agent") or "agy"),
                 "project": str(r.get("project") or ""),
                 "model_id": str(r.get("model_id") or ""),
@@ -3599,7 +4291,8 @@ Usage:
   agy-quota-statusline daily [FLAGS]   Render N-week terminal token heatmap & peak summary
   agy-quota-statusline weekly [FLAGS]  Show weekly usage trend & model family breakdown
   agy-quota-statusline monthly [FLAGS] Show monthly usage trend & model family breakdown
-  agy-quota-statusline sidebar [FLAGS] Live narrow-pane sidebar (supports --split 1/3 pane)
+  agy-quota-statusline sidebar [FLAGS] Live narrow-pane sidebar (click/Enter to jump/resume)
+  agy-quota-statusline open <QUERY>    Focus live agy tab or resume saved session by ID/title
   agy-quota-statusline doctor [FLAGS]  Run read-only diagnostics (settings, skills, ledger, latency)
   agy-quota-statusline export [FLAGS]  Export local usage ledger to CSV or JSON
   agy-quota-statusline --demo          Preview single-line status bar offline
@@ -4121,6 +4814,51 @@ def _run_cli_subcommand(args: list[str]) -> int:
             sys.stdout.write(serialized)
         return 0
 
+    if sub == "open":
+        dry_run = False
+        query_parts: list[str] = []
+        for tok in rest:
+            if tok == "--dry-run":
+                dry_run = True
+            elif tok in ("-h", "--help"):
+                print_help()
+                return 0
+            elif tok.startswith("-"):
+                print(f"Unknown option for open: {tok}", file=sys.stderr)
+                return 2
+            else:
+                query_parts.append(tok)
+
+        query = " ".join(query_parts).strip()
+        if not query:
+            print("Usage: aq open <SESSION_ID_PREFIX|TITLE> [--dry-run]", file=sys.stderr)
+            return 2
+
+        rows = load_ledger_rows()
+        matched = resolve_session_by_query(query, rows)
+        if matched is None:
+            # 若输入本身像完整会话 ID，允许直接按 ID 跳转／恢复
+            raw_cid = query.lstrip("#")
+            if len(raw_cid) >= 16 and " " not in raw_cid:
+                cid = raw_cid
+                title = f"#{raw_cid[:6]}"
+            else:
+                msg = (
+                    f"No session matches '{query}'. Run `aq sessions` to list IDs."
+                    if en
+                    else f"未找到匹配「{query}」的会话，可运行 `aq sessions` 查看短 ID。"
+                )
+                print(msg, file=sys.stderr)
+                return 1
+        else:
+            cid = str(matched.get("conversation_id") or "")
+            title = format_session_display_name(matched, include_short_id=False)
+
+        ok, _, msg = open_session_in_terminal(cid, title=title, dry_run=dry_run, en=en)
+        stream = sys.stdout if ok else sys.stderr
+        print(msg, file=stream)
+        return 0 if ok else 1
+
     suggestion = _suggest_subcommand(sub)
     if suggestion:
         hint_line = f"Did you mean: {suggestion}?" if en else f"你是不是想输入：`{suggestion}`？（例如 `aq {suggestion}`）"
@@ -4135,7 +4873,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--version" in args or "-v" in args:
         print(f"agy-quota-statusline {__version__}")
         return 0
-    if args and args[0] in ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "doctor", "export", "help", "-h", "--help"):
+    if args and args[0] in ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "open", "doctor", "export", "help", "-h", "--help"):
         return _run_cli_subcommand(args)
     if "--demo" in args:
         print(

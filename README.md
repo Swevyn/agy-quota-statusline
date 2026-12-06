@@ -13,7 +13,7 @@
 - **实时输出 token 速度**：基于 `context_window.total_output_tokens` 跨次采样计算生成速率，流式输出时采用 EMA 平滑并亮青高亮（`⚡85 t/s`），空闲后保留展示上一轮速率（`85 t/s`），并兼容批量上报与 `/rewind` 计数重置。
 - **缓存命中率与预计消耗价值（含烧钱红警）**：宽屏展示 Prompt Cache 命中率（`cache 73%`）；优先读取 `agy` 推送的 `cost.total_usd`，订阅套餐未返回 `cost` 时自动按模型公开目录价估算（`~$0.42`）；当单会话超阈值（默认 `$5`）或 2 分钟内短时骤增（≥150k token 或 ≥`$1.50`）时触发亮红 `[!]` 异常烧钱预警。
 - **本地 SQLite 会话账本与多维度报表**：利用 Python 标准库 `sqlite3` 按节流周期静默记录会话与按日增量消耗（仅保存末级项目名，绝不存绝对路径，跨天精准拆分且兼容 `/rewind` 不缩水），随时用 `aq status`、`aq sessions --sort cost`、`aq daily`（12 周热力图）及 `aq weekly`／`aq monthly`（模型家族占比拆解）复盘消耗。
-- **纯标准库实时分屏侧边栏（`aq sidebar`）**：内置 ANSI 备用屏实时窄屏监控面板（32--50 列零折行），实时展示 5h／周配额进度条、今日累计、活跃会话速率与烧钱告警；支持 `aq sidebar --split` 一键在 tmux／iTerm2／Ghostty 右侧 1/3 分屏启动且保持原焦点，并附带 `/aq-sidebar` 斜杠命令。
+- **纯标准库实时分屏侧边栏（`aq sidebar`）**：内置 ANSI 备用屏实时窄屏监控面板（32--50 列零折行），自动读取 `agy` 会话标题与短 ID，支持**鼠标左键点击**或**方向键／回车／数字键**直跳对应会话（运行中会话直接切换原终端 Tab／分屏，历史会话自动在原目录新开 Tab 执行 `agy --resume` 恢复）；支持 `aq sidebar --split` 一键右侧 1/3 分屏及 `/aq-sidebar` 斜杠命令。
 - **运维自检、预算守护与数据导出**：内置 `aq doctor` 一键检查安装文件、`settings.json` 挂载、Skills、SQLite 账本与状态栏冷启动耗时；支持日／周估算费用预算上限（超限自动亮红告警并呈现预算进度条）；支持 `aq export` 将会话或按日账本导出为标准 CSV／JSON。
 - **多模型家族自动跟随**：根据当前活跃模型（Gemini／Claude／GPT 等）自动筛选对应配额桶，并按桶名关键字与 `reset_in_seconds` 双重推断周期。
 - **原生主题融合与高容错**：仅使用标准 ANSI 16 色与 Python 3 标准库，无第三方依赖，异常或数据库不可写时静默兜底零崩溃，不会触发 `agy` 30 次失败自动禁用。
@@ -69,8 +69,9 @@ aq sessions --sort cost    # 按估算费用排行（支持 tokens|cache|time、
 aq daily                   # 近 12 周终端日热力图与峰值汇总（支持 --weeks 4..26、--model、--demo、--json）
 aq weekly                  # 周度趋势与 Gemini / Claude / GPT 模型家族占比拆解（支持 --limit、--model）
 aq monthly                 # 月度趋势与模型家族消耗占比拆解（支持 --limit、--model）
-aq sidebar                 # 全屏／窄屏实时监控侧边栏（按 q 退出、r 刷新，支持 --once / --demo / --session ID）
+aq sidebar                 # 全屏／窄屏实时监控侧边栏（鼠标点击或 ↑↓+回车跳转打开会话，q 退出，r 刷新）
 aq sidebar --split         # 在 tmux / iTerm2 / Ghostty 右侧 1/3 分屏自动启动侧边栏（保持原输入焦点）
+aq open <ID前缀|标题词>     # 直接切换至正在运行的对应会话标签页，或在原目录新标签恢复历史会话
 aq doctor                  # 一键自检配置、Skill、SQLite 账本、分屏后端与状态栏冷启动延迟（支持 --json）
 aq export --format csv     # 导出会话或按日账本为 CSV/JSON（支持 --table daily、--days N、--model、-o FILE）
 ```
