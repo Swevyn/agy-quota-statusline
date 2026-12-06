@@ -19,6 +19,7 @@ description: >-
 - `/aq daily [...]`：透传参数运行 `aq daily ...`
 - `/aq weekly [...]`：透传参数运行 `aq weekly ...`
 - `/aq monthly [...]`：透传参数运行 `aq monthly ...`
+- `/aq sidebar [...]`：若含 `--split` 或 `--once`／`--json` 直接透传；否则默认附带 `--once` 展示单帧侧边栏快照（需实时分屏时引导或执行 `aq sidebar --split`）
 - `/aq demo`：运行 `aq --demo`、`aq daily --demo` 或对应子命令加 `--demo`
 - `/aq help`：运行 `aq --help`
 

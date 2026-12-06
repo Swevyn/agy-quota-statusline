@@ -14,6 +14,7 @@
 - daily    [--weeks N] [--model STR] [--demo] [--json]
 - weekly   [--limit N] [--model STR] [--demo] [--json]
 - monthly  [--limit N] [--model STR] [--demo] [--json]
+- sidebar  [--split] [--once] [--interval SEC] [--session ID] [--model STR] [--limit N] [--width N] [--height N] [--demo] [--json]
 - --demo / --version / --help
 
 环境变量配置（均为可选）：
@@ -37,7 +38,7 @@ import time
 import unicodedata
 from typing import Any
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -2293,6 +2294,781 @@ def render_period_report(
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Phase 3 (v0.6.0): 纯标准库实时侧边栏 `sidebar`、分屏启动器与子命令拼写纠错
+# ---------------------------------------------------------------------------
+KNOWN_SUBCOMMANDS = ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "help")
+SIDEBAR_LIVE_TTL_SECONDS = 15.0
+SIDEBAR_RATE_DISPLAY_TTL_SECONDS = 300.0
+
+
+def _suggest_subcommand(bad_cmd: str) -> str | None:
+    """对拼写错误的子命令提供最相近建议（如 stauts -> status）。"""
+    cleaned = (bad_cmd or "").strip().lower()
+    if not cleaned:
+        return None
+    import difflib
+
+    matches = difflib.get_close_matches(cleaned, KNOWN_SUBCOMMANDS, n=1, cutoff=0.6)
+    return matches[0] if matches else None
+
+
+def _truncate_ansi(text: str, max_width: int) -> str:
+    """按可见宽度安全截断带 ANSI 颜色序列的单行文本，避免窄屏折行。"""
+    if max_width <= 0:
+        return ""
+    if visible_width(text) <= max_width:
+        return text
+
+    out: list[str] = []
+    w = 0
+    i = 0
+    has_ansi = False
+    n = len(text)
+    limit = max(0, max_width - 1)
+    while i < n:
+        if text[i] == "\x1b":
+            m = ANSI_RE.match(text, i)
+            if m:
+                out.append(m.group(0))
+                has_ansi = True
+                i = m.end()
+                continue
+        ch = text[i]
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if w + cw > limit:
+            break
+        out.append(ch)
+        w += cw
+        i += 1
+    out.append("…")
+    if has_ansi:
+        out.append(RESET)
+    return "".join(out)
+
+
+def _render_kv_row(left: str, right: str, width: int) -> str:
+    """左右对齐排布单行键值，确保总宽度不超过 width 且不折行。"""
+    rw = visible_width(right)
+    if rw >= width:
+        return _truncate_ansi(right, width)
+    avail_left = max(1, width - rw - 1)
+    left_fit = _truncate_ansi(left, avail_left)
+    gap = max(1, width - visible_width(left_fit) - rw)
+    return f"{left_fit}{' ' * gap}{right}"
+
+
+def _extract_quota_snapshot_from_state(
+    state: dict[str, Any],
+    now_ts: float,
+    preferred_conv: str | None = None,
+) -> dict[str, Any]:
+    """从状态缓存中提取最新（或指定会话）的 5h / 周配额快照并实时折算倒计时。"""
+    chosen_slot: dict[str, Any] | None = None
+    if preferred_conv:
+        pref = preferred_conv.strip()
+        if pref in state and isinstance(state[pref], dict) and isinstance(state[pref].get("quota_cache"), dict):
+            chosen_slot = state[pref]
+        else:
+            for cid, slot in state.items():
+                if (
+                    isinstance(slot, dict)
+                    and isinstance(slot.get("quota_cache"), dict)
+                    and (cid == pref or cid.startswith(pref))
+                ):
+                    chosen_slot = slot
+                    break
+
+    if chosen_slot is None:
+        best_ts = -1.0
+        for slot in state.values():
+            if not isinstance(slot, dict):
+                continue
+            qc = slot.get("quota_cache")
+            if not isinstance(qc, dict):
+                continue
+            if not (isinstance(qc.get("5h"), dict) or isinstance(qc.get("weekly"), dict)):
+                continue
+            upd = float(slot.get("updated_at") or 0.0)
+            if upd >= best_ts:
+                best_ts = upd
+                chosen_slot = slot
+
+    def _parse_entry(entry: Any) -> dict[str, Any] | None:
+        if not isinstance(entry, dict):
+            return None
+        frac = entry.get("fraction")
+        pct = clamp(float(frac) * 100.0, 0.0, 100.0) if isinstance(frac, (int, float)) else None
+        reset_sec: int | None = None
+        reset_ep = entry.get("reset_epoch")
+        if isinstance(reset_ep, (int, float)):
+            reset_sec = max(0, int(round(float(reset_ep) - now_ts)))
+        else:
+            bkt = entry.get("bucket")
+            if isinstance(bkt, dict) and isinstance(bkt.get("_reset_sec"), (int, float)):
+                reset_sec = max(0, int(bkt["_reset_sec"]))
+        return {
+            "id": str(entry.get("id") or ""),
+            "pct": round(pct, 1) if pct is not None else None,
+            "reset_sec": reset_sec,
+            "updated_at": float(entry.get("updated_at") or 0.0),
+        }
+
+    if chosen_slot is None:
+        return {"family": None, "5h": None, "weekly": None, "updated_at": 0.0}
+
+    qc = chosen_slot.get("quota_cache") if isinstance(chosen_slot.get("quota_cache"), dict) else {}
+    return {
+        "family": qc.get("family") or chosen_slot.get("last_family"),
+        "5h": _parse_entry(qc.get("5h")),
+        "weekly": _parse_entry(qc.get("weekly")),
+        "updated_at": float(chosen_slot.get("updated_at") or 0.0),
+    }
+
+
+def _compact_model_short(model_name: str, model_id: str) -> str:
+    """将模型名压缩为适合窄屏侧边栏展示的简短标签。"""
+    raw = (model_name or model_id or "-").strip()
+    compact = format_model({"id": model_id, "display_name": raw}, compact=True)
+    return compact or raw
+
+
+def load_sidebar_snapshot(
+    db_path: str | None = None,
+    state_path: str | None = None,
+    now_ts: float | None = None,
+    session_filter: str | None = None,
+    model_substr: str | None = None,
+    limit: int = 6,
+) -> dict[str, Any]:
+    """只读聚合本地 SQLite 账本与状态缓存，生成 sidebar 所需的结构化快照。"""
+    ts = time.time() if now_ts is None else float(now_ts)
+    rows = load_ledger_rows(db_path=db_path)
+    daily_rows = load_daily_rows(db_path=db_path)
+    state = load_speed_state(state_path or state_file_path())
+
+    # 融合 state 里的实时输出速率与活跃标记
+    enriched: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        cid = str(item.get("conversation_id") or "")
+        slot = state.get(cid) if isinstance(state.get(cid), dict) else None
+        is_live = False
+        rate: float | None = None
+        if slot is not None:
+            upd = float(slot.get("updated_at") or 0.0)
+            recent = 0.0 <= (ts - upd) <= SIDEBAR_LIVE_TTL_SECONDS
+            is_live = recent and (
+                bool(slot.get("was_active", False))
+                or str(item.get("agent_state") or "").lower() in ACTIVE_STATES
+            )
+            lr = slot.get("last_rate")
+            rt = slot.get("rate_ts")
+            if (
+                isinstance(lr, (int, float))
+                and lr > 0.0
+                and isinstance(rt, (int, float))
+                and 0.0 <= (ts - float(rt)) <= SIDEBAR_RATE_DISPLAY_TTL_SECONDS
+            ):
+                rate = round(float(lr), 1)
+        else:
+            last_seen = float(item.get("last_seen") or 0.0)
+            is_live = (
+                0.0 <= (ts - last_seen) <= SIDEBAR_LIVE_TTL_SECONDS
+                and str(item.get("agent_state") or "").lower() in ACTIVE_STATES
+            )
+        item["is_live"] = is_live
+        item["output_rate"] = rate
+        enriched.append(item)
+
+    # 计算今日汇总（优先按 daily_usage 当日行，缺失时回退近 24h 会话）
+    today_str = _local_day_str(ts)
+    today_daily = [d for d in daily_rows if d.get("day") == today_str]
+    today_sessions = _filter_rows(enriched, since_ts=ts - 86400.0)
+    if today_daily:
+        today_tokens = sum(int(d.get("total_tokens") or 0) for d in today_daily)
+        today_usd = round(sum(float(d.get("cost_usd") or 0.0) for d in today_daily), 4)
+        today_in = sum(int(d.get("input_tokens") or 0) for d in today_daily)
+        today_cr = sum(int(d.get("cache_read_tokens") or 0) for d in today_daily)
+        today_cc = sum(int(d.get("cache_create_tokens") or 0) for d in today_daily)
+        today_cache = _calc_cache_pct(today_in, today_cr, today_cc)
+        today_burn_alerts = max(
+            sum(int(d.get("burn_alerts") or 0) for d in today_daily),
+            sum(1 for r in today_sessions if r.get("burn_alert")),
+        )
+    else:
+        today_tokens = sum(int(r.get("total_tokens") or 0) for r in today_sessions)
+        today_usd = round(sum(float(r.get("cost_usd") or 0.0) for r in today_sessions), 4)
+        today_in = sum(int(r.get("input_tokens") or 0) for r in today_sessions)
+        today_cr = sum(int(r.get("cache_read_tokens") or 0) for r in today_sessions)
+        today_cc = sum(int(r.get("cache_create_tokens") or 0) for r in today_sessions)
+        today_cache = _calc_cache_pct(today_in, today_cr, today_cc)
+        today_burn_alerts = sum(1 for r in today_sessions if r.get("burn_alert"))
+
+    filtered = _filter_rows(enriched, model_substr=model_substr)
+    ordered = sorted(
+        filtered,
+        key=lambda r: (1 if r.get("is_live") else 0, float(r.get("last_seen") or 0.0)),
+        reverse=True,
+    )
+
+    focused: dict[str, Any] | None = None
+    if session_filter:
+        needle = session_filter.strip().lower()
+        for r in ordered:
+            cid = str(r.get("conversation_id") or "").lower()
+            if cid == needle:
+                focused = r
+                break
+        if focused is None:
+            for r in ordered:
+                cid = str(r.get("conversation_id") or "").lower()
+                if cid.startswith(needle) or needle in cid:
+                    focused = r
+                    break
+
+    preferred_cid = str(focused.get("conversation_id")) if focused else (session_filter or None)
+    quota_snap = _extract_quota_snapshot_from_state(state, ts, preferred_conv=preferred_cid)
+
+    return {
+        "version": __version__,
+        "generated_at": ts,
+        "quota": quota_snap,
+        "today": {
+            "day": today_str,
+            "total_tokens": today_tokens,
+            "cost_usd": today_usd,
+            "cache_hit_pct": round(today_cache, 1) if today_cache is not None else None,
+            "sessions_count": len(today_sessions),
+            "live_count": sum(1 for r in enriched if r.get("is_live")),
+            "burn_alerts": today_burn_alerts,
+        },
+        "total_sessions": len(ordered),
+        "session_filter": session_filter,
+        "focused_session": focused,
+        "sessions": ordered[: max(1, limit)],
+    }
+
+
+def demo_sidebar_snapshot(
+    now_ts: float | None = None,
+    tick: int = 0,
+    session_filter: str | None = None,
+    model_substr: str | None = None,
+    limit: int = 6,
+) -> dict[str, Any]:
+    """生成高保真侧边栏演示快照（支持按 tick 微幅跳动速率与倒计时）。"""
+    ts = time.time() if now_ts is None else float(now_ts)
+    rows = demo_ledger_rows(now_ts=ts)
+    # 注入示例实时速率与活跃状态
+    demo_rates = (91.4, 78.2, None, None)
+    enriched: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        item = dict(r)
+        base_rate = demo_rates[idx] if idx < len(demo_rates) else None
+        if idx == 0:
+            item["is_live"] = True
+            item["output_rate"] = round((base_rate or 90.0) + ((tick % 5) - 2) * 2.3, 1)
+        elif idx == 1:
+            item["is_live"] = True
+            item["output_rate"] = round((base_rate or 78.0) + ((tick % 3) - 1) * 1.8, 1)
+        else:
+            item["is_live"] = False
+            item["output_rate"] = base_rate
+        enriched.append(item)
+
+    filtered = _filter_rows(enriched, model_substr=model_substr)
+    focused: dict[str, Any] | None = None
+    if session_filter:
+        needle = session_filter.strip().lower()
+        for r in filtered:
+            cid = str(r.get("conversation_id") or "").lower()
+            if cid == needle or cid.startswith(needle) or needle in cid:
+                focused = r
+                break
+
+    five_h_rem = max(60, 2 * 3600 + 45 * 60 - tick)
+    wk_rem = max(3600, 6 * 86400 + 4 * 3600 - tick)
+    today_in = sum(int(r.get("input_tokens") or 0) for r in enriched[:3])
+    today_cr = sum(int(r.get("cache_read_tokens") or 0) for r in enriched[:3])
+    today_cc = sum(int(r.get("cache_create_tokens") or 0) for r in enriched[:3])
+    today_cache = _calc_cache_pct(today_in, today_cr, today_cc)
+
+    return {
+        "version": __version__,
+        "generated_at": ts,
+        "quota": {
+            "family": "gemini",
+            "5h": {"id": "gemini_5h_quota", "pct": 78.0, "reset_sec": five_h_rem, "updated_at": ts},
+            "weekly": {"id": "gemini_weekly_quota", "pct": 92.0, "reset_sec": wk_rem, "updated_at": ts},
+            "updated_at": ts,
+        },
+        "today": {
+            "day": _local_day_str(ts),
+            "total_tokens": sum(int(r.get("total_tokens") or 0) for r in enriched[:3]),
+            "cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in enriched[:3]), 4),
+            "cache_hit_pct": round(today_cache, 1) if today_cache is not None else 76.0,
+            "sessions_count": 3,
+            "live_count": 2,
+            "burn_alerts": 1,
+        },
+        "total_sessions": len(filtered),
+        "session_filter": session_filter,
+        "focused_session": focused,
+        "sessions": filtered[: max(1, limit)],
+    }
+
+
+def render_sidebar_frame(
+    snapshot: dict[str, Any],
+    width: int = 42,
+    height: int = 30,
+    en: bool = False,
+    interval: float = 1.0,
+    demo: bool = False,
+    now_ts: float | None = None,
+) -> str:
+    """渲染单帧纯标准库 ANSI 侧边栏，严格约束每行可见宽度不超过 width。"""
+    w = max(28, min(120, int(width)))
+    h = max(14, int(height))
+    ts = float(snapshot.get("generated_at") or (time.time() if now_ts is None else now_ts))
+    divider = f"{FG_GRAY}{'─' * w}{RESET}"
+
+    clock = datetime.fromtimestamp(ts).strftime("%H:%M:%S")
+    badge = f"{FG_YELLOW}DEMO{RESET} {FG_GRAY}{clock}{RESET}" if demo else f"{FG_GRAY}{clock}{RESET}"
+    title = f"{BOLD}{FG_BRIGHT_CYAN}⚡ agy sidebar{RESET}"
+    lines: list[str] = [_render_kv_row(title, badge, w), divider]
+
+    # 1. 实时配额双窗口区
+    quota = snapshot.get("quota") if isinstance(snapshot.get("quota"), dict) else {}
+    fam = str(quota.get("family") or "").strip()
+    q_hdr_left = f"{BOLD}{'QUOTA' if en else '实时配额'}{RESET}"
+    q_hdr_right = f"{FG_MAGENTA}{fam}{RESET}" if fam else f"{FG_GRAY}--{RESET}"
+    lines.append(_render_kv_row(q_hdr_left, q_hdr_right, w))
+
+    bar_w = max(6, min(20, w - 24)) if w >= 32 else 0
+    for key, lbl in (("5h", "5h"), ("weekly", "wk" if en else "周")):
+        lbl_pad = _pad_visible(lbl, 2)
+        bkt = quota.get(key) if isinstance(quota.get(key), dict) else None
+        if bkt and isinstance(bkt.get("pct"), (int, float)):
+            pct = clamp(float(bkt["pct"]), 0.0, 100.0)
+            col = quota_color(pct)
+            bar = f"{format_bar(pct, bar_w, col)} " if bar_w > 0 else ""
+            left = f" {FG_GRAY}{lbl_pad}{RESET} {bar}{col}{pct:3.0f}%{RESET}"
+            dur = format_duration(bkt.get("reset_sec"), en=en)
+            right = f"{FG_GRAY}({dur}){RESET}" if dur else ""
+            lines.append(_render_kv_row(left, right, w))
+        else:
+            left = f" {FG_GRAY}{lbl_pad} --{RESET}"
+            right = f"{FG_GRAY}{'waiting' if en else '等待采样'}{RESET}"
+            lines.append(_render_kv_row(left, right, w))
+
+    lines.append(divider)
+
+    # 2. 今日汇总区
+    today = snapshot.get("today") if isinstance(snapshot.get("today"), dict) else {}
+    today_usd = float(today.get("cost_usd") or 0.0)
+    today_tok = int(today.get("total_tokens") or 0)
+    today_cache = today.get("cache_hit_pct")
+    today_sess = int(today.get("sessions_count") or 0)
+    live_cnt = int(today.get("live_count") or 0)
+    burn_cnt = int(today.get("burn_alerts") or 0)
+
+    t_hdr_left = f"{BOLD}{'TODAY' if en else '今日累计'}{RESET}"
+    if burn_cnt > 0:
+        t_hdr_right = f"{BOLD}{FG_BRIGHT_RED}[!]{burn_cnt}{' burn' if en else ' 烧钱警报'}{RESET}"
+    elif live_cnt > 0:
+        t_hdr_right = f"{FG_BRIGHT_CYAN}⚡{live_cnt} {'live' if en else '活跃'}{RESET}"
+    else:
+        t_hdr_right = f"{FG_GRAY}{today.get('day', '')}{RESET}"
+    lines.append(_render_kv_row(t_hdr_left, t_hdr_right, w))
+
+    usd_col = FG_BRIGHT_RED if burn_cnt > 0 or today_usd >= 10.0 else (FG_BRIGHT_YELLOW if today_usd >= 3.0 else FG_GREEN)
+    lines.append(
+        _render_kv_row(
+            f" {usd_col}{BOLD}~${today_usd:.2f}{RESET}",
+            f"{FG_WHITE}{format_compact_tokens(today_tok)}{RESET} {FG_GRAY}tok{RESET}",
+            w,
+        )
+    )
+    cache_text = f"{FG_CYAN}cache {today_cache:.0f}%{RESET}" if isinstance(today_cache, (int, float)) else f"{FG_GRAY}cache --{RESET}"
+    sess_text = (
+        f"{FG_GRAY}{today_sess} sess{RESET}" if en else f"{FG_GRAY}{today_sess} 个会话{RESET}"
+    )
+    lines.append(_render_kv_row(f" {cache_text}", sess_text, w))
+
+    lines.append(divider)
+
+    # 3. 单会话聚焦模式或活跃会话卡片列表
+    focused = snapshot.get("focused_session") if isinstance(snapshot.get("focused_session"), dict) else None
+    session_filter = snapshot.get("session_filter")
+    if session_filter:
+        f_hdr = f"{BOLD}{'FOCUS SESSION' if en else '当前会话聚焦'}{RESET}"
+        if focused is None:
+            lines.append(_render_kv_row(f_hdr, f"{FG_GRAY}--{RESET}", w))
+            miss = (
+                f" {FG_GRAY}No session matches '{session_filter}'{RESET}"
+                if en
+                else f" {FG_GRAY}未找到匹配「{session_filter}」的会话{RESET}"
+            )
+            lines.append(_truncate_ansi(miss, w))
+        else:
+            is_live = bool(focused.get("is_live"))
+            burn = bool(focused.get("burn_alert"))
+            st_badge = (
+                f"{BOLD}{FG_BRIGHT_RED}[!] BURN{RESET}"
+                if burn
+                else (f"{FG_BRIGHT_CYAN}⚡LIVE{RESET}" if is_live else f"{FG_GRAY}● IDLE{RESET}")
+            )
+            lines.append(_render_kv_row(f_hdr, st_badge, w))
+            proj = str(focused.get("project") or "-")
+            usd = float(focused.get("cost_usd") or 0.0)
+            usd_c = FG_BRIGHT_RED if burn else (FG_BRIGHT_YELLOW if usd >= 2.0 else FG_GREEN)
+            lines.append(_render_kv_row(f" {BOLD}{FG_WHITE}{proj}{RESET}", f"{usd_c}~${usd:.2f}{RESET}", w))
+
+            m_short = _compact_model_short(str(focused.get("model_name") or ""), str(focused.get("model_id") or ""))
+            rate = focused.get("output_rate")
+            rate_s = (
+                f"{FG_BRIGHT_CYAN}⚡{rate:.0f} t/s{RESET}"
+                if isinstance(rate, (int, float)) and rate > 0
+                else f"{FG_GRAY}{_format_relative_time(float(focused.get('last_seen') or ts), ts, en)}{RESET}"
+            )
+            lines.append(_render_kv_row(f" {FG_MAGENTA}{m_short}{RESET}", rate_s, w))
+
+            ctx_pct = clamp(float(focused.get("ctx_used_pct") or 0.0), 0.0, 100.0)
+            ctx_col = FG_BRIGHT_RED if ctx_pct >= 80 else (FG_YELLOW if ctx_pct >= 60 else FG_CYAN)
+            ctx_bar = f"{format_bar(ctx_pct, bar_w, ctx_col)} " if bar_w > 0 else ""
+            lines.append(_render_kv_row(f" {FG_GRAY}ctx{RESET} {ctx_bar}", f"{ctx_col}{ctx_pct:.0f}%{RESET}", w))
+
+            in_t = int(focused.get("input_tokens") or 0)
+            out_t = int(focused.get("output_tokens") or 0)
+            cr_t = int(focused.get("cache_read_tokens") or 0)
+            cc_t = int(focused.get("cache_create_tokens") or 0)
+            lines.append(
+                _render_kv_row(
+                    f" {FG_GRAY}in {RESET}{format_compact_tokens(in_t)}",
+                    f"{FG_GRAY}out {RESET}{format_compact_tokens(out_t)}",
+                    w,
+                )
+            )
+            c_pct = _row_cache_hit_pct(focused)
+            c_lbl = f"{c_pct:.0f}%" if c_pct is not None else "--"
+            lines.append(
+                _render_kv_row(
+                    f" {FG_GRAY}cacheR {RESET}{format_compact_tokens(cr_t)}",
+                    f"{FG_CYAN}{c_lbl}{RESET} {FG_GRAY}W:{format_compact_tokens(cc_t)}{RESET}",
+                    w,
+                )
+            )
+    else:
+        sessions = snapshot.get("sessions") if isinstance(snapshot.get("sessions"), list) else []
+        total_sess = int(snapshot.get("total_sessions") or len(sessions))
+        # 底部预留 2 行（分割线 + 快捷键栏），动态计算最多容纳多少张 2 行会话卡片
+        avail_rows = max(2, h - len(lines) - 3)
+        max_cards = max(1, avail_rows // 2)
+        shown = sessions[:max_cards]
+        s_hdr_left = f"{BOLD}{'SESSIONS' if en else '活跃会话'}{RESET}"
+        s_hdr_right = f"{FG_GRAY}{len(shown)}/{total_sess}{RESET}"
+        lines.append(_render_kv_row(s_hdr_left, s_hdr_right, w))
+
+        if not shown:
+            empty_msg = (
+                f" {FG_GRAY}No ledger data yet. Try --demo.{RESET}"
+                if en
+                else f" {FG_GRAY}暂无本地会话，可先用 --demo 预览{RESET}"
+            )
+            lines.append(_truncate_ansi(empty_msg, w))
+        else:
+            for r in shown:
+                burn = bool(r.get("burn_alert"))
+                is_live = bool(r.get("is_live"))
+                if burn:
+                    icon = f"{BOLD}{FG_BRIGHT_RED}[!]{RESET}"
+                elif is_live:
+                    icon = f"{FG_BRIGHT_CYAN}⚡{RESET}"
+                else:
+                    icon = f"{FG_GRAY}●{RESET}"
+
+                proj = str(r.get("project") or "-")
+                usd = float(r.get("cost_usd") or 0.0)
+                usd_c = FG_BRIGHT_RED if burn else (FG_BRIGHT_YELLOW if usd >= 2.0 else FG_GREEN)
+                row1 = _render_kv_row(f"{icon} {BOLD if is_live else ''}{proj}{RESET}", f"{usd_c}~${usd:.2f}{RESET}", w)
+
+                m_short = _compact_model_short(str(r.get("model_name") or ""), str(r.get("model_id") or ""))
+                ctx_pct = float(r.get("ctx_used_pct") or 0.0)
+                meta_left = f"  {FG_MAGENTA}{m_short}{RESET} {FG_GRAY}ctx {ctx_pct:.0f}%{RESET}"
+                rate = r.get("output_rate")
+                if isinstance(rate, (int, float)) and rate > 0 and is_live:
+                    meta_right = f"{FG_BRIGHT_CYAN}{rate:.0f} t/s{RESET}"
+                else:
+                    c_pct = _row_cache_hit_pct(r)
+                    rel = _format_relative_time(float(r.get("last_seen") or ts), ts, en)
+                    if c_pct is not None and w >= 42:
+                        meta_right = f"{FG_CYAN}{c_pct:.0f}%{RESET} {FG_GRAY}{rel}{RESET}"
+                    else:
+                        meta_right = f"{FG_GRAY}{rel}{RESET}"
+                row2 = _render_kv_row(meta_left, meta_right, w)
+                lines.append(row1)
+                lines.append(row2)
+
+    lines.append(divider)
+    int_str = f"{interval:g}s"
+    foot_left = f"{FG_GRAY}{'q quit · r refresh · ' if en else 'q 退出 · r 刷新 · '}{int_str}{RESET}"
+    foot_right = f"{FG_GRAY}v{__version__}{RESET}"
+    lines.append(_render_kv_row(foot_left, foot_right, w))
+    return "\n".join(lines)
+
+
+def _applescript_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def detect_split_backend(
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+    which_fn: Any = None,
+) -> str:
+    """自动识别当前终端环境对应的右侧 1/3 分屏后端。"""
+    import shutil
+
+    e = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    which = shutil.which if which_fn is None else which_fn
+
+    if (e.get("TMUX_PANE") or e.get("TMUX")) and which("tmux"):
+        return "tmux"
+    if plat == "darwin" and which("osascript"):
+        if e.get("ITERM_SESSION_ID"):
+            return "iterm2"
+        if (e.get("TERM_PROGRAM") or "").strip().lower() == "ghostty":
+            return "ghostty"
+    return "unsupported"
+
+
+def build_sidebar_launch_command(
+    script_path: str,
+    passthrough_args: list[str],
+    env: dict[str, str] | None = None,
+) -> str:
+    """构造传递给新分屏的安全 shell 启动命令（自动透传关键环境变量）。"""
+    import shlex
+
+    e = os.environ if env is None else env
+    env_parts: list[str] = []
+    for k in (
+        "AGY_STATUSLINE_LANG",
+        "AGY_STATUSLINE_DB_PATH",
+        "AGY_STATUSLINE_STATE_DIR",
+        "AGY_STATUSLINE_BURN_ALERT_USD",
+    ):
+        val = e.get(k)
+        if val:
+            env_parts.append(f"{k}={shlex.quote(val)}")
+
+    cmd_parts = [shlex.quote(script_path), "sidebar"] + [shlex.quote(a) for a in passthrough_args]
+    return " ".join(env_parts + cmd_parts)
+
+
+def build_split_invocation(backend: str, launch_cmd: str) -> list[str]:
+    """根据终端后端生成具体的分屏子进程参数列表。"""
+    if backend == "tmux":
+        return ["tmux", "split-window", "-h", "-p", "33", "-d", launch_cmd]
+
+    if backend == "iterm2":
+        escaped = _applescript_escape(launch_cmd)
+        script = (
+            'tell application id "com.googlecode.iterm2"\n'
+            "  tell current window\n"
+            "    set srcSession to current session\n"
+            "    tell srcSession\n"
+            f'      set sideSession to (split vertically with default profile command "{escaped}")\n'
+            "    end tell\n"
+            "    try\n"
+            "      set totalCols to (columns of srcSession) + (columns of sideSession)\n"
+            "      set targetCols to round (totalCols / 3)\n"
+            "      if targetCols < 34 then set targetCols to 34\n"
+            "      set columns of sideSession to targetCols\n"
+            "    end try\n"
+            "    select srcSession\n"
+            "  end tell\n"
+            "end tell"
+        )
+        return ["osascript", "-e", script]
+
+    if backend == "ghostty":
+        escaped = _applescript_escape(launch_cmd)
+        script = (
+            'tell application id "com.mitchellh.ghostty"\n'
+            "  set win to front window\n"
+            "  set srcTerm to focused terminal of selected tab of win\n"
+            "  set cfg to new surface configuration\n"
+            f'  set initial input of cfg to "{escaped}\\n"\n'
+            "  split srcTerm direction right with configuration cfg\n"
+            "  focus srcTerm\n"
+            "end tell"
+        )
+        return ["osascript", "-e", script]
+
+    raise ValueError(f"Unsupported split backend: {backend}")
+
+
+def launch_sidebar_split(
+    passthrough_args: list[str],
+    dry_run: bool = False,
+    en: bool = False,
+    env: dict[str, str] | None = None,
+    platform: str | None = None,
+    which_fn: Any = None,
+    script_path: str | None = None,
+) -> int:
+    """在当前终端右侧 1/3 宽打开实时侧边栏分屏，保持原面板焦点。"""
+    import subprocess
+
+    backend = detect_split_backend(env=env, platform=platform, which_fn=which_fn)
+    exe = script_path or os.path.abspath(sys.argv[0] or __file__)
+    launch_cmd = build_sidebar_launch_command(exe, passthrough_args, env=env)
+
+    if backend == "unsupported":
+        if en:
+            print(
+                "Auto-split supports tmux, iTerm2, and Ghostty (macOS >= 1.3).\n"
+                f"Open a right split manually and run:\n  {launch_cmd}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                "自动分屏目前支持 tmux、iTerm2 与 Ghostty（macOS ≥ 1.3）。\n"
+                f"请手动在右侧新建分屏并运行：\n  {launch_cmd}",
+                file=sys.stderr,
+            )
+        return 1
+
+    argv = build_split_invocation(backend, launch_cmd)
+    if dry_run:
+        print(f"[split:{backend}] {launch_cmd}")
+        return 0
+
+    try:
+        res = subprocess.run(argv, text=True, capture_output=True, timeout=8)
+    except Exception as exc:
+        print(f"Failed to launch {backend} split: {exc}\nManual command:\n  {launch_cmd}", file=sys.stderr)
+        return 1
+
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        hint = ""
+        if backend in ("iterm2", "ghostty") and ("-1743" in err or "-2741" in err or "not authorized" in err.lower()):
+            hint = (
+                "\nTip: Grant macOS Automation permission (System Settings -> Privacy & Security -> Automation) "
+                "or run the command outside a restricted sandbox."
+                if en
+                else "\n提示：请在「系统设置 -> 隐私与安全性 -> 自动化」允许控制终端，或在非沙箱环境运行。"
+            )
+        print(
+            f"Failed to split {backend}: {err or 'unknown error'}{hint}\nManual command:\n  {launch_cmd}",
+            file=sys.stderr,
+        )
+        return 1
+
+    msg = (
+        f"Opened agy sidebar in right 1/3 split ({backend})."
+        if en
+        else f"已在右侧 1/3 分屏打开 agy sidebar（{backend}）。"
+    )
+    print(msg)
+    return 0
+
+
+def run_sidebar_loop(
+    interval: float = 1.0,
+    once: bool = False,
+    demo: bool = False,
+    session_filter: str | None = None,
+    model_substr: str | None = None,
+    limit: int = 6,
+    width_override: int | None = None,
+    height_override: int | None = None,
+    en: bool = False,
+) -> int:
+    """运行侧边栏单帧或 ANSI 备用屏实时轮询循环（按 q / Ctrl+C 干净退出，按 r 立即刷新）。"""
+    import shutil
+
+    def _cur_size() -> tuple[int, int]:
+        tsize = shutil.get_terminal_size(fallback=(44, 30))
+        cw = width_override if width_override is not None else tsize.columns
+        ch = height_override if height_override is not None else tsize.lines
+        return max(28, cw), max(14, ch)
+
+    def _build_frame(tick: int) -> str:
+        cw, ch = _cur_size()
+        snap = (
+            demo_sidebar_snapshot(tick=tick, session_filter=session_filter, model_substr=model_substr, limit=limit)
+            if demo
+            else load_sidebar_snapshot(session_filter=session_filter, model_substr=model_substr, limit=limit)
+        )
+        return render_sidebar_frame(snap, width=cw, height=ch, en=en, interval=interval, demo=demo)
+
+    if once or not sys.stdout.isatty():
+        print(_build_frame(0))
+        return 0
+
+    import select
+
+    fd = None
+    old_termios = None
+    try:
+        if sys.stdin.isatty():
+            import termios
+            import tty
+
+            fd = sys.stdin.fileno()
+            old_termios = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+    except Exception:
+        fd = None
+        old_termios = None
+
+    tick = 0
+    try:
+        sys.stdout.write("\033[?1049h\033[?25l")
+        sys.stdout.flush()
+        while True:
+            frame = _build_frame(tick)
+            lines = frame.split("\n")
+            rendered = "\033[H" + "\n".join(line + "\033[K" for line in lines) + "\033[J"
+            sys.stdout.write(rendered)
+            sys.stdout.flush()
+            tick += 1
+
+            deadline = time.monotonic() + interval
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if fd is not None:
+                    rlist, _, _ = select.select([fd], [], [], min(0.15, remaining))
+                    if rlist:
+                        ch = os.read(fd, 1)
+                        if ch in (b"q", b"Q", b"\x03", b"\x1b"):
+                            return 0
+                        if ch in (b"r", b"R"):
+                            break
+                else:
+                    time.sleep(min(0.2, remaining))
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if fd is not None and old_termios is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_termios)
+            except Exception:
+                pass
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+
 def print_help() -> None:
     print(
         f"""agy-quota-statusline {__version__} (alias: aq)
@@ -2304,6 +3080,7 @@ Usage:
   agy-quota-statusline daily [FLAGS]   Render N-week terminal token heatmap & peak summary
   agy-quota-statusline weekly [FLAGS]  Show weekly usage trend & model family breakdown
   agy-quota-statusline monthly [FLAGS] Show monthly usage trend & model family breakdown
+  agy-quota-statusline sidebar [FLAGS] Live narrow-pane sidebar (supports --split 1/3 pane)
   agy-quota-statusline --demo          Preview single-line status bar offline
   agy-quota-statusline --version       Print version
 
@@ -2319,6 +3096,17 @@ Flags for `daily` / `weekly` / `monthly`:
   --limit N                       Periods in `weekly` (default: 8) / `monthly` (default: 6)
   --model NAME                    Filter by model family substring (gemini, claude, gpt)
   --demo / --json                 Preview sample data or output JSON
+
+Flags for `sidebar`:
+  --split                         Open in right 1/3 terminal split (tmux / iTerm2 / Ghostty)
+  --dry-run                       Print detected split backend & command without opening pane
+  --once                          Render a single frame and exit (useful for checks/pipes)
+  --interval SEC                  Refresh interval in seconds (0.5--30, default: 1.0)
+  --session ID                    Focus a single conversation by ID or prefix
+  --model NAME                    Filter sessions by model substring
+  --limit N                       Max sessions to display (1--30, default: 6)
+  --width N / --height N          Override render width / height for layout testing
+  --demo / --json                 Preview sample data or output snapshot JSON
 
 Environment:
   AGY_STATUSLINE_LANG=zh|en       UI language (default: zh)
@@ -2523,7 +3311,162 @@ def _run_cli_subcommand(args: list[str]) -> int:
             print(render_period_report(filtered, period=sub, limit=limit, en=en))
         return 0
 
-    print(f"Unknown command: {sub}\nRun `agy-quota-statusline --help` for usage.", file=sys.stderr)
+    if sub == "sidebar":
+        interval = 1.0
+        once = False
+        do_split = False
+        dry_run = False
+        session_filter: str | None = None
+        model_substr: str | None = None
+        limit = 6
+        width_override: int | None = None
+        height_override: int | None = None
+        passthrough: list[str] = []
+
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--split":
+                do_split = True
+                i += 1
+            elif tok == "--dry-run":
+                dry_run = True
+                i += 1
+            elif tok == "--once":
+                once = True
+                i += 1
+            elif tok in ("--demo", "--json"):
+                if tok == "--demo":
+                    passthrough.append(tok)
+                i += 1
+            elif tok == "--interval" and i + 1 < len(rest):
+                try:
+                    interval = float(rest[i + 1])
+                except ValueError:
+                    print(f"Invalid --interval value: {rest[i + 1]}", file=sys.stderr)
+                    return 2
+                passthrough.extend(["--interval", rest[i + 1]])
+                i += 2
+            elif tok.startswith("--interval="):
+                raw_v = tok.split("=", 1)[1]
+                try:
+                    interval = float(raw_v)
+                except ValueError:
+                    print(f"Invalid --interval value: {tok}", file=sys.stderr)
+                    return 2
+                passthrough.append(tok)
+                i += 1
+            elif tok == "--session" and i + 1 < len(rest):
+                session_filter = rest[i + 1]
+                passthrough.extend(["--session", rest[i + 1]])
+                i += 2
+            elif tok.startswith("--session="):
+                session_filter = tok.split("=", 1)[1]
+                passthrough.append(tok)
+                i += 1
+            elif tok == "--model" and i + 1 < len(rest):
+                model_substr = rest[i + 1]
+                passthrough.extend(["--model", rest[i + 1]])
+                i += 2
+            elif tok.startswith("--model="):
+                model_substr = tok.split("=", 1)[1]
+                passthrough.append(tok)
+                i += 1
+            elif tok == "--limit" and i + 1 < len(rest):
+                try:
+                    limit = int(rest[i + 1])
+                except ValueError:
+                    print(f"Invalid --limit value: {rest[i + 1]}", file=sys.stderr)
+                    return 2
+                passthrough.extend(["--limit", rest[i + 1]])
+                i += 2
+            elif tok.startswith("--limit="):
+                raw_v = tok.split("=", 1)[1]
+                try:
+                    limit = int(raw_v)
+                except ValueError:
+                    print(f"Invalid --limit value: {tok}", file=sys.stderr)
+                    return 2
+                passthrough.append(tok)
+                i += 1
+            elif tok == "--width" and i + 1 < len(rest):
+                try:
+                    width_override = int(rest[i + 1])
+                except ValueError:
+                    print(f"Invalid --width value: {rest[i + 1]}", file=sys.stderr)
+                    return 2
+                i += 2
+            elif tok.startswith("--width="):
+                try:
+                    width_override = int(tok.split("=", 1)[1])
+                except ValueError:
+                    print(f"Invalid --width value: {tok}", file=sys.stderr)
+                    return 2
+                i += 1
+            elif tok == "--height" and i + 1 < len(rest):
+                try:
+                    height_override = int(rest[i + 1])
+                except ValueError:
+                    print(f"Invalid --height value: {rest[i + 1]}", file=sys.stderr)
+                    return 2
+                i += 2
+            elif tok.startswith("--height="):
+                try:
+                    height_override = int(tok.split("=", 1)[1])
+                except ValueError:
+                    print(f"Invalid --height value: {tok}", file=sys.stderr)
+                    return 2
+                i += 1
+            elif tok in ("-h", "--help"):
+                print_help()
+                return 0
+            else:
+                print(f"Unknown option for sidebar: {tok}", file=sys.stderr)
+                return 2
+
+        if not math.isfinite(interval) or interval < 0.5 or interval > 30.0:
+            print(f"Invalid --interval value: {interval} (must be between 0.5 and 30)", file=sys.stderr)
+            return 2
+        if limit < 1 or limit > 30:
+            print(f"Invalid --limit value: {limit} (must be between 1 and 30)", file=sys.stderr)
+            return 2
+        if width_override is not None and (width_override < 28 or width_override > 200):
+            print(f"Invalid --width value: {width_override} (must be between 28 and 200)", file=sys.stderr)
+            return 2
+        if height_override is not None and (height_override < 14 or height_override > 200):
+            print(f"Invalid --height value: {height_override} (must be between 14 and 200)", file=sys.stderr)
+            return 2
+
+        if do_split:
+            return launch_sidebar_split(passthrough_args=passthrough, dry_run=dry_run, en=en)
+
+        if as_json:
+            snap = (
+                demo_sidebar_snapshot(session_filter=session_filter, model_substr=model_substr, limit=limit)
+                if use_demo
+                else load_sidebar_snapshot(session_filter=session_filter, model_substr=model_substr, limit=limit)
+            )
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+            return 0
+
+        return run_sidebar_loop(
+            interval=interval,
+            once=once,
+            demo=use_demo,
+            session_filter=session_filter,
+            model_substr=model_substr,
+            limit=limit,
+            width_override=width_override,
+            height_override=height_override,
+            en=en,
+        )
+
+    suggestion = _suggest_subcommand(sub)
+    if suggestion:
+        hint_line = f"Did you mean: {suggestion}?" if en else f"你是不是想输入：`{suggestion}`？（例如 `aq {suggestion}`）"
+        print(f"Unknown command: {sub}\n{hint_line}\nRun `agy-quota-statusline --help` for usage.", file=sys.stderr)
+    else:
+        print(f"Unknown command: {sub}\nRun `agy-quota-statusline --help` for usage.", file=sys.stderr)
     return 2
 
 
@@ -2532,7 +3475,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--version" in args or "-v" in args:
         print(f"agy-quota-statusline {__version__}")
         return 0
-    if args and args[0] in ("status", "sessions", "daily", "weekly", "monthly", "help", "-h", "--help"):
+    if args and args[0] in ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "help", "-h", "--help"):
         return _run_cli_subcommand(args)
     if "--demo" in args:
         print(
@@ -2552,9 +3495,9 @@ def main(argv: list[str] | None = None) -> int:
         if sys.stdin.isatty():
             print(render_status_summary(load_ledger_rows(), en=is_english_mode()))
             hint = (
-                f"\n{FG_GRAY}Tip: aq sessions --sort cost | aq daily | aq weekly | aq monthly | aq --help{RESET}"
+                f"\n{FG_GRAY}Tip: aq sidebar --split | aq sessions --sort cost | aq daily | aq weekly | aq --help{RESET}"
                 if is_english_mode()
-                else f"\n{FG_GRAY}常用命令：aq sessions --sort cost | aq daily | aq weekly | aq monthly | aq --help{RESET}"
+                else f"\n{FG_GRAY}常用命令：aq sidebar --split | aq sessions --sort cost | aq daily | aq weekly | aq --help{RESET}"
             )
             print(hint)
             return 0

@@ -541,6 +541,9 @@ class InstallerEndToEndTests(unittest.TestCase):
         env["HOME"] = str(home)
         env.pop("AGY_SETTINGS_PATH", None)
         env.pop("AGY_STATUSLINE_INSTALL_DIR", None)
+        env.pop("AGY_STATUSLINE_SKILL_DIR", None)
+        env.pop("AGY_STATUSLINE_SKILLS_BASE_DIR", None)
+        env.pop("AGY_STATUSLINE_SIDEBAR_SKILL_DIR", None)
         return subprocess.run(
             ["bash", str(INSTALLER), *(extra_args or [])],
             text=True,
@@ -565,11 +568,13 @@ class InstallerEndToEndTests(unittest.TestCase):
             target_bin = home / ".local" / "bin" / "agy-quota-statusline"
             alias_bin = home / ".local" / "bin" / "aq"
             skill_file = home / ".gemini" / "config" / "skills" / "aq" / "SKILL.md"
+            sidebar_skill_file = home / ".gemini" / "config" / "skills" / "aq-sidebar" / "SKILL.md"
             self.assertTrue(target_bin.is_file())
             self.assertTrue(os.access(target_bin, os.X_OK))
             self.assertTrue(alias_bin.is_symlink())
             self.assertEqual(os.readlink(alias_bin), "agy-quota-statusline")
             self.assertTrue(skill_file.is_file())
+            self.assertTrue(sidebar_skill_file.is_file())
 
             backups = list(settings_file.parent.glob("settings.json.bak.*"))
             self.assertGreaterEqual(len(backups), 1)
@@ -596,6 +601,7 @@ class InstallerEndToEndTests(unittest.TestCase):
             self.assertFalse(alias_bin.exists())
             self.assertFalse(alias_bin.is_symlink())
             self.assertFalse(skill_file.exists())
+            self.assertFalse(sidebar_skill_file.exists())
             cfg_after = json.loads(settings_file.read_text(encoding="utf-8"))
             self.assertNotIn("statusLine", cfg_after)
             self.assertEqual(cfg_after["colorScheme"], "terminal")
@@ -919,6 +925,193 @@ class LedgerCacheBurnAndCliTests(unittest.TestCase):
             text=True, capture_output=True, env=env, timeout=5,
         )
         self.assertEqual(res_bad_l.returncode, 2)
+
+
+class SidebarAndSplitTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._prev_state = os.environ.get("AGY_STATUSLINE_STATE_DIR")
+        self._prev_db = os.environ.get("AGY_STATUSLINE_DB_PATH")
+        self._prev_lang = os.environ.get("AGY_STATUSLINE_LANG")
+        os.environ["AGY_STATUSLINE_STATE_DIR"] = self._tmp.name
+        os.environ["AGY_STATUSLINE_DB_PATH"] = str(Path(self._tmp.name) / "usage.db")
+        os.environ["AGY_STATUSLINE_LANG"] = "zh"
+
+    def tearDown(self):
+        for key, prev in (
+            ("AGY_STATUSLINE_STATE_DIR", self._prev_state),
+            ("AGY_STATUSLINE_DB_PATH", self._prev_db),
+            ("AGY_STATUSLINE_LANG", self._prev_lang),
+        ):
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        self._tmp.cleanup()
+
+    def test_sidebar_frame_width_bounds_and_cjk_alignment(self):
+        snap = SL.demo_sidebar_snapshot(now_ts=1_780_000_000.0)
+        for en in (False, True):
+            for width in (30, 36, 42, 56, 80):
+                frame = SL.render_sidebar_frame(snap, width=width, height=26, en=en, demo=True)
+                lines = frame.split("\n")
+                self.assertGreaterEqual(len(lines), 10)
+                for line in lines:
+                    self.assertLessEqual(
+                        SL.visible_width(line),
+                        width,
+                        msg=f"Overflow at width={width}, en={en}: {strip_ansi(line)!r}",
+                    )
+
+        # 验证中文 `5h` 与 `周` 进度条列起点严格对齐
+        zh_lines = [strip_ansi(l) for l in SL.render_sidebar_frame(snap, width=42, height=26, en=False, demo=True).split("\n")]
+        l_5h = next(l for l in zh_lines if l.startswith(" 5h "))
+        l_wk = next(l for l in zh_lines if l.startswith(" 周 "))
+        self.assertEqual(SL.visible_width(l_5h.split("━")[0]), SL.visible_width(l_wk.split("━")[0]))
+
+    def test_sidebar_snapshot_merges_ledger_and_live_state(self):
+        base_ts = 1_780_000_000.0
+        # 模拟一次真实状态栏调用以写入 state_file (quota_cache + speed) 与 SQLite 账本
+        p1 = {
+            "conversation_id": "conv-live-001",
+            "agent_state": "working",
+            "workspace": {"project_dir": "/Users/demo/my-app"},
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "context_window": {
+                "used_percentage": 35.0,
+                "total_input_tokens": 120_000,
+                "total_output_tokens": 4_000,
+                "cache_read_input_tokens": 80_000,
+                "cache_creation_input_tokens": 5_000,
+            },
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.74, "reset_in_seconds": 7200},
+                "gemini-weekly": {"remaining_fraction": 0.88, "reset_in_seconds": 400000},
+            },
+        }
+        p2 = {
+            **p1,
+            "context_window": {
+                **p1["context_window"],
+                "total_output_tokens": 4_400,
+            },
+        }
+        SL.render_statusline(p1, now_ts=base_ts)
+        SL.render_statusline(p2, now_ts=base_ts + 4.0)
+
+        snap = SL.load_sidebar_snapshot(now_ts=base_ts + 6.0)
+        self.assertEqual(snap["quota"]["family"], "gemini")
+        self.assertAlmostEqual(snap["quota"]["5h"]["pct"], 74.0, places=1)
+        self.assertAlmostEqual(snap["quota"]["weekly"]["pct"], 88.0, places=1)
+        self.assertEqual(snap["today"]["live_count"], 1)
+        self.assertEqual(len(snap["sessions"]), 1)
+        self.assertTrue(snap["sessions"][0]["is_live"])
+        self.assertGreater(snap["sessions"][0]["output_rate"], 50.0)
+        self.assertEqual(snap["sessions"][0]["project"], "my-app")
+
+        # 单会话前缀聚焦匹配 & 未命中降级
+        snap_focus = SL.load_sidebar_snapshot(now_ts=base_ts + 6.0, session_filter="conv-live")
+        self.assertIsNotNone(snap_focus["focused_session"])
+        frame_focus = strip_ansi(SL.render_sidebar_frame(snap_focus, width=42, height=26, en=False))
+        self.assertIn("当前会话聚焦", frame_focus)
+        self.assertIn("my-app", frame_focus)
+
+        snap_miss = SL.load_sidebar_snapshot(now_ts=base_ts + 6.0, session_filter="not-exist-xyz")
+        self.assertIsNone(snap_miss["focused_session"])
+        frame_miss = strip_ansi(SL.render_sidebar_frame(snap_miss, width=42, height=26, en=True))
+        self.assertIn("No session matches", frame_miss)
+
+    def test_sidebar_cli_once_demo_json_and_validation(self):
+        env = os.environ.copy()
+        res_once = subprocess.run(
+            [sys.executable, str(SCRIPT), "sidebar", "--demo", "--once", "--width", "40", "--height", "24"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_once.returncode, 0, msg=res_once.stderr)
+        plain = strip_ansi(res_once.stdout)
+        self.assertIn("agy sidebar", plain)
+        self.assertIn("实时配额", plain)
+
+        res_json = subprocess.run(
+            [sys.executable, str(SCRIPT), "sidebar", "--demo", "--json", "--model", "claude"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_json.returncode, 0, msg=res_json.stderr)
+        data = json.loads(res_json.stdout)
+        self.assertEqual(data["version"], SL.__version__)
+        self.assertTrue(all("claude" in (s.get("model_family", "") + s.get("model_name", "").lower()) for s in data["sessions"]))
+
+        for bad_args in (
+            ["sidebar", "--interval", "0.1"],
+            ["sidebar", "--interval", "abc"],
+            ["sidebar", "--limit", "0"],
+            ["sidebar", "--width", "10"],
+            ["sidebar", "--height", "5"],
+            ["sidebar", "--unknown-flag"],
+        ):
+            r = subprocess.run([sys.executable, str(SCRIPT), *bad_args], text=True, capture_output=True, env=env, timeout=5)
+            self.assertEqual(r.returncode, 2, msg=f"Expected exit 2 for {bad_args}, got {r.returncode}")
+
+    def test_split_backend_detection_invocation_and_dry_run(self):
+        fake_which = lambda name: f"/usr/bin/{name}"
+        self.assertEqual(SL.detect_split_backend({"TMUX_PANE": "%1"}, "darwin", fake_which), "tmux")
+        self.assertEqual(SL.detect_split_backend({"ITERM_SESSION_ID": "w0t0p0"}, "darwin", fake_which), "iterm2")
+        self.assertEqual(SL.detect_split_backend({"TERM_PROGRAM": "ghostty"}, "darwin", fake_which), "ghostty")
+        self.assertEqual(SL.detect_split_backend({"TERM_PROGRAM": "Apple_Terminal"}, "darwin", fake_which), "unsupported")
+        self.assertEqual(SL.detect_split_backend({"ITERM_SESSION_ID": "w0t0p0"}, "linux", fake_which), "unsupported")
+
+        cmd = SL.build_sidebar_launch_command("/tmp/my bar/aq", ["--demo", "--interval", "2"], env={"AGY_STATUSLINE_LANG": "en"})
+        self.assertIn("AGY_STATUSLINE_LANG=en", cmd)
+        self.assertIn("'/tmp/my bar/aq' sidebar --demo --interval 2", cmd)
+
+        tmux_argv = SL.build_split_invocation("tmux", cmd)
+        self.assertEqual(tmux_argv[:6], ["tmux", "split-window", "-h", "-p", "33", "-d"])
+        iterm_argv = SL.build_split_invocation("iterm2", cmd)
+        self.assertEqual(iterm_argv[0], "osascript")
+        self.assertIn("com.googlecode.iterm2", iterm_argv[2])
+        self.assertIn("select srcSession", iterm_argv[2])
+        ghostty_argv = SL.build_split_invocation("ghostty", cmd)
+        self.assertIn("com.mitchellh.ghostty", ghostty_argv[2])
+        self.assertIn("focus srcTerm", ghostty_argv[2])
+
+        # CLI --split --dry-run 端到端测试（模拟不支持环境返回 1 并给手动命令）
+        env_unsup = os.environ.copy()
+        for k in ("TMUX", "TMUX_PANE", "ITERM_SESSION_ID", "TERM_PROGRAM"):
+            env_unsup.pop(k, None)
+        res_unsup = subprocess.run(
+            [sys.executable, str(SCRIPT), "sidebar", "--split", "--dry-run", "--demo"],
+            text=True, capture_output=True, env=env_unsup, timeout=5,
+        )
+        self.assertEqual(res_unsup.returncode, 1)
+        self.assertIn("sidebar --demo", res_unsup.stderr)
+
+        # 若本机装有 osascript，模拟 iTerm2 环境 dry-run 返回 0
+        if subprocess.run(["which", "osascript"], capture_output=True).returncode == 0 and sys.platform == "darwin":
+            env_iterm = {**env_unsup, "ITERM_SESSION_ID": "w0t0p0:demo"}
+            res_it = subprocess.run(
+                [sys.executable, str(SCRIPT), "sidebar", "--split", "--dry-run", "--demo"],
+                text=True, capture_output=True, env=env_iterm, timeout=5,
+            )
+            self.assertEqual(res_it.returncode, 0, msg=res_it.stderr)
+            self.assertIn("[split:iterm2]", res_it.stdout)
+            self.assertIn("--demo", res_it.stdout)
+
+    def test_unknown_subcommand_typo_suggestion(self):
+        env = os.environ.copy()
+        r1 = subprocess.run([sys.executable, str(SCRIPT), "stauts"], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(r1.returncode, 2)
+        self.assertIn("status", r1.stderr)
+
+        r2 = subprocess.run(
+            [sys.executable, str(SCRIPT), "sidbar"],
+            text=True, capture_output=True, env={**env, "AGY_STATUSLINE_LANG": "en"}, timeout=5,
+        )
+        self.assertEqual(r2.returncode, 2)
+        self.assertIn("Did you mean: sidebar?", r2.stderr)
+
+        r3 = subprocess.run([sys.executable, str(SCRIPT), "zzzzz999"], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(r3.returncode, 2)
+        self.assertNotIn("Did you mean", r3.stderr)
 
 
 if __name__ == "__main__":

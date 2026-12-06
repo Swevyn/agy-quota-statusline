@@ -12,9 +12,13 @@ ALIAS_NAME="aq"
 TARGET_BIN="$INSTALL_DIR/$INSTALL_NAME"
 ALIAS_BIN="$INSTALL_DIR/$ALIAS_NAME"
 SETTINGS_FILE="${AGY_SETTINGS_PATH:-$HOME/.gemini/antigravity-cli/settings.json}"
-SKILL_DIR="${AGY_STATUSLINE_SKILL_DIR:-$HOME/.gemini/config/skills/aq}"
+SKILLS_BASE_DIR="${AGY_STATUSLINE_SKILLS_BASE_DIR:-$HOME/.gemini/config/skills}"
+SKILL_DIR="${AGY_STATUSLINE_SKILL_DIR:-$SKILLS_BASE_DIR/aq}"
 SKILL_FILE="$SKILL_DIR/SKILL.md"
 SKILL_MARKER="$SKILL_DIR/.agy-quota-managed"
+SIDEBAR_SKILL_DIR="${AGY_STATUSLINE_SIDEBAR_SKILL_DIR:-$SKILLS_BASE_DIR/aq-sidebar}"
+SIDEBAR_SKILL_FILE="$SIDEBAR_SKILL_DIR/SKILL.md"
+SIDEBAR_SKILL_MARKER="$SIDEBAR_SKILL_DIR/.agy-quota-managed"
 
 ACTION="install"
 USE_SYMLINK="false"
@@ -156,6 +160,11 @@ if [ "$ACTION" = "uninstall" ]; then
     rmdir "$SKILL_DIR" 2>/dev/null || true
     echo "[remove] $SKILL_DIR (slash command /aq)"
   fi
+  if [ -f "$SIDEBAR_SKILL_MARKER" ]; then
+    rm -f "$SIDEBAR_SKILL_FILE" "$SIDEBAR_SKILL_MARKER"
+    rmdir "$SIDEBAR_SKILL_DIR" 2>/dev/null || true
+    echo "[remove] $SIDEBAR_SKILL_DIR (slash command /aq-sidebar)"
+  fi
   if [ -f "$SETTINGS_FILE" ]; then
     update_settings "uninstall"
   fi
@@ -213,24 +222,34 @@ else
   echo "[alias]  Skipped $ALIAS_BIN (already exists and is not managed by agy-quota-statusline)"
 fi
 
-# 安装 /aq 斜杠命令 Skill（不覆盖用户自行维护的非托管 SKILL.md）
-LOCAL_SKILL="${SCRIPT_DIR:+$SCRIPT_DIR/skills/aq/SKILL.md}"
-if [ ! -e "$SKILL_FILE" ] || [ -f "$SKILL_MARKER" ]; then
-  mkdir -p "$SKILL_DIR"
-  if [ -n "$LOCAL_SKILL" ] && [ -f "$LOCAL_SKILL" ]; then
-    cp "$LOCAL_SKILL" "$SKILL_FILE"
-    touch "$SKILL_MARKER"
-    echo "[skill]  $SKILL_FILE (enables /aq in agy CLI)"
-  elif command -v curl >/dev/null 2>&1; then
-    SKILL_URL="https://raw.githubusercontent.com/${REPO}/${REF}/skills/aq/SKILL.md"
-    if curl -fsSL "$SKILL_URL" -o "$SKILL_FILE" 2>/dev/null; then
-      touch "$SKILL_MARKER"
-      echo "[skill]  $SKILL_FILE (enables /aq in agy CLI)"
+install_managed_skill() {
+  local skill_name="$1"
+  local dest_dir="$2"
+  local dest_file="$3"
+  local dest_marker="$4"
+  local local_src="${SCRIPT_DIR:+$SCRIPT_DIR/skills/$skill_name/SKILL.md}"
+
+  if [ ! -e "$dest_file" ] || [ -f "$dest_marker" ]; then
+    mkdir -p "$dest_dir"
+    if [ -n "$local_src" ] && [ -f "$local_src" ]; then
+      cp "$local_src" "$dest_file"
+      touch "$dest_marker"
+      echo "[skill]  $dest_file (enables /$skill_name in agy CLI)"
+    elif command -v curl >/dev/null 2>&1; then
+      local skill_url="https://raw.githubusercontent.com/${REPO}/${REF}/skills/${skill_name}/SKILL.md"
+      if curl -fsSL "$skill_url" -o "$dest_file" 2>/dev/null; then
+        touch "$dest_marker"
+        echo "[skill]  $dest_file (enables /$skill_name in agy CLI)"
+      fi
     fi
+  else
+    echo "[skill]  Skipped $dest_file (existing unmanaged skill)"
   fi
-else
-  echo "[skill]  Skipped $SKILL_FILE (existing unmanaged skill)"
-fi
+}
+
+# 安装 /aq 与 /aq-sidebar 斜杠命令 Skill（不覆盖用户自行维护的非托管 SKILL.md）
+install_managed_skill "aq" "$SKILL_DIR" "$SKILL_FILE" "$SKILL_MARKER"
+install_managed_skill "aq-sidebar" "$SIDEBAR_SKILL_DIR" "$SIDEBAR_SKILL_FILE" "$SIDEBAR_SKILL_MARKER"
 
 update_settings "install"
 
@@ -239,6 +258,6 @@ echo "[preview]"
 "$TARGET_BIN" --demo
 echo ""
 echo "Installed successfully! New agy sessions will auto-load this status line."
-echo "CLI commands: aq status | aq sessions --sort cost | aq daily | aq weekly | aq monthly"
-echo "In agy TUI:   /aq (restart agy once to discover the /aq slash command)"
+echo "CLI commands: aq status | aq sessions --sort cost | aq daily | aq weekly | aq monthly | aq sidebar --split"
+echo "In agy TUI:   /aq or /aq-sidebar (restart agy once to discover new slash commands)"
 echo "If agy is already open, run: /statusline $DISPLAY_CMD"
