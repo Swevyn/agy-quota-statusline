@@ -20,6 +20,8 @@ description: >-
 - `/aq weekly [...]`：透传参数运行 `aq weekly ...`
 - `/aq monthly [...]`：透传参数运行 `aq monthly ...`
 - `/aq sidebar [...]`：若含 `--split` 或 `--once`／`--json` 直接透传；否则默认附带 `--once` 展示单帧侧边栏快照（需实时分屏时引导或执行 `aq sidebar --split`）
+- `/aq doctor [...]`：透传参数运行 `aq doctor ...`（一键自检脚本、配置、Skill、账本与耗时）
+- `/aq export [...]`：透传参数运行 `aq export ...`（支持 `--format csv|json`、`--table sessions|daily`、`--days N`、`-o FILE`）
 - `/aq demo`：运行 `aq --demo`、`aq daily --demo` 或对应子命令加 `--demo`
 - `/aq help`：运行 `aq --help`
 

@@ -4,7 +4,7 @@
 
 ## 当前阶段
 
-已完成 Phase 3（v0.6.0：纯标准库 `aq sidebar` 实时监控侧边栏、`aq sidebar --split` 右侧 1/3 自动分屏、`/aq-sidebar` 斜杠命令 Skill 与子命令拼写纠错）开发、全量测试与本地部署，等待确认是否提交并推送至 `Swevyn/agy-quota-statusline`，以及后续是否推进 v0.5.1 运维守护或 Phase 4 跨 Agent 聚合。
+已完成 v0.6.1（`aq doctor` 一键自检、日／周预算红线守护与 `aq export` CSV/JSON 导出）开发、全量验证、本地部署并同步至远端 `Swevyn/agy-quota-statusline`，等待确认是否启动 Phase 4（v0.7.0 跨 Agent 只读 Adapter）。
 
 ## 进行中
 
@@ -12,7 +12,6 @@
 
 ## 待办
 
-- 运维与预算守护（可选小版本）：`aq doctor` 一键自检、日／周预算上限告警配置及 `aq export`（CSV/JSON）
 - Phase 4（v0.7.0）：跨 Agent 只读 Adapter（可选接入 Claude Code / Codex 本地日志统一账本与侧边栏）
 - 持续观察实机 `5h` 倒计时偶发「即将重置」现象与防抖参数（10s / 8%）在长会话中的体感
 
@@ -22,6 +21,8 @@
 
 ## 最近完成
 
+- 2026-12-06 11:43：完成 v0.6.1 运维与预算守护：新增 `aq doctor` 只读全链路自检（覆盖 Python、脚本／`aq`、settings.json、Skills、SQLite 账本、分屏后端、预算与 3 次冷启动延迟压测）、`AGY_STATUSLINE_DAILY_BUDGET_USD`／`AGY_STATUSLINE_WEEKLY_BUDGET_USD` 日／周预算进度条与 60s 缓存超支红警联动、以及 `aq export`（CSV/JSON、`sessions`/`daily`、`--days`/`--model` 与原子写文件）
+- 2026-12-06 11:39：提交并推送 Phase 3（v0.6.0，`a17fd28`）至远端 `Swevyn/agy-quota-statusline`，验证 GitHub Raw `skills/aq-sidebar/SKILL.md` 返回 HTTP 200
 - 2026-12-06 03:22：完成 Phase 3（v0.6.0）：新增纯标准库实时监控侧边栏 `aq sidebar`（支持 ANSI 备用屏零闪烁刷新、`--once`、`--demo`、`--json`、`--session` 单会话聚焦、32--50 列严格防折行与中英文双语）、`aq sidebar --split` 一键右侧 1/3 分屏（支持 tmux / iTerm2 / Ghostty 保持原焦点及 `--dry-run`）、`/aq-sidebar` 斜杠命令 Skill 托管安装／卸载，以及基于 `difflib` 的子命令拼写纠错提示
 - 2026-12-06 03:12：同步 `README.md`／`AGENTS.md`／`ROADMAP.md` 中的 `/aq` 斜杠命令与进度记录，并将 v0.5.0（`bd8a2ea`）与 `/aq` 集成（`cfd9096`）推送至远端 `Swevyn/agy-quota-statusline`
 - 2026-12-06 02:59：完成 `/aq` 斜杠命令 Skill 注册（`skills/aq/SKILL.md` 及 `install.sh` 托管安装／卸载）、交互式终端无参执行 `aq` 直接展示总览，以及 v0.4.0 升级后 `daily_usage` 旧账本基线平滑回填（`cfd9096`）
@@ -38,6 +39,7 @@
 
 ## 最近验证
 
+- 2026-12-06 11:43：运行 `python3 -m unittest discover -s tests -v`（38/38 通过，新增 `doctor` 沙箱健康与损坏检测、日／周预算跨 `status`/`sidebar`/单行状态栏超支红警联动、`export` CSV/JSON 与原子落盘及异常码 2 测试）、`bash -n install.sh`、`git diff --check` 及本机 `--stack` 部署后实机 `aq doctor` 全 8 项 `[OK]` 验收（冷启动均值 ~63.9 ms）。
 - 2026-12-06 03:22：运行 `python3 -m unittest discover -s tests -v`（35/35 通过，含侧边栏 30--80 列宽度防折行与中文 `5h`/`周` 垂直对齐、账本与实时 state 融合、单会话聚焦、`--once`/`--demo`/`--json` 与非法参数退出码 2、`tmux`/`iTerm2`/`Ghostty` 分屏检测与 `--dry-run`、子命令拼写纠错及 `install.sh` 双 Skill 沙箱安装卸载）、`bash -n install.sh`、20 次冷启动延迟压测（均值 ~106.7 ms）及本机部署实测。
 - 2026-12-06 03:10：推送前复验全量测试 `python3 -m unittest discover -s tests -v`（30/30 通过）、`bash -n install.sh` 通过，核对本机已部署 `~/.local/bin/agy-quota-statusline` 及 `~/.gemini/config/skills/aq/SKILL.md` 与仓库零差异，并完成 `git diff --check` 检查。
 - 2026-12-06 02:51：运行 `python3 -m unittest discover -s tests -v`（30/30 通过，含跨天增量记账与防 `/rewind` 扣减、旧库无 `daily_usage` 自动回退 `sessions` 聚合、`daily`/`weekly`/`monthly` 中英文及 `--json`/`--model`/`--weeks`/`--limit` 正常与异常退出码 2 验证）、`bash -n install.sh` 及本机 `aq daily/weekly/monthly --demo` 渲染验收，并完成本地 `~/.local/bin/agy-quota-statusline` 部署。

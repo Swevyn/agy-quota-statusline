@@ -14,6 +14,7 @@
 - **缓存命中率与预计消耗价值（含烧钱红警）**：宽屏展示 Prompt Cache 命中率（`cache 73%`）；优先读取 `agy` 推送的 `cost.total_usd`，订阅套餐未返回 `cost` 时自动按模型公开目录价估算（`~$0.42`）；当单会话超阈值（默认 `$5`）或 2 分钟内短时骤增（≥150k token 或 ≥`$1.50`）时触发亮红 `[!]` 异常烧钱预警。
 - **本地 SQLite 会话账本与多维度报表**：利用 Python 标准库 `sqlite3` 按节流周期静默记录会话与按日增量消耗（仅保存末级项目名，绝不存绝对路径，跨天精准拆分且兼容 `/rewind` 不缩水），随时用 `aq status`、`aq sessions --sort cost`、`aq daily`（12 周热力图）及 `aq weekly`／`aq monthly`（模型家族占比拆解）复盘消耗。
 - **纯标准库实时分屏侧边栏（`aq sidebar`）**：内置 ANSI 备用屏实时窄屏监控面板（32--50 列零折行），实时展示 5h／周配额进度条、今日累计、活跃会话速率与烧钱告警；支持 `aq sidebar --split` 一键在 tmux／iTerm2／Ghostty 右侧 1/3 分屏启动且保持原焦点，并附带 `/aq-sidebar` 斜杠命令。
+- **运维自检、预算守护与数据导出**：内置 `aq doctor` 一键检查安装文件、`settings.json` 挂载、Skills、SQLite 账本与状态栏冷启动耗时；支持日／周估算费用预算上限（超限自动亮红告警并呈现预算进度条）；支持 `aq export` 将会话或按日账本导出为标准 CSV／JSON。
 - **多模型家族自动跟随**：根据当前活跃模型（Gemini／Claude／GPT 等）自动筛选对应配额桶，并按桶名关键字与 `reset_in_seconds` 双重推断周期。
 - **原生主题融合与高容错**：仅使用标准 ANSI 16 色与 Python 3 标准库，无第三方依赖，异常或数据库不可写时静默兜底零崩溃，不会触发 `agy` 30 次失败自动禁用。
 
@@ -70,9 +71,11 @@ aq weekly                  # 周度趋势与 Gemini / Claude / GPT 模型家族�
 aq monthly                 # 月度趋势与模型家族消耗占比拆解（支持 --limit、--model）
 aq sidebar                 # 全屏／窄屏实时监控侧边栏（按 q 退出、r 刷新，支持 --once / --demo / --session ID）
 aq sidebar --split         # 在 tmux / iTerm2 / Ghostty 右侧 1/3 分屏自动启动侧边栏（保持原输入焦点）
+aq doctor                  # 一键自检配置、Skill、SQLite 账本、分屏后端与状态栏冷启动延迟（支持 --json）
+aq export --format csv     # 导出会话或按日账本为 CSV/JSON（支持 --table daily、--days N、--model、-o FILE）
 ```
 
-在 `agy` 对话框内（重启一次 `agy` 生效）也可以直接使用斜杠命令：`/aq`、`/aq sessions --sort cost`、`/aq daily`、`/aq weekly`、`/aq monthly`，或直接用 `/aq-sidebar` 一键拉起右侧 1/3 实时监控分屏。
+在 `agy` 对话框内（重启一次 `agy` 生效）也可以直接使用斜杠命令：`/aq`、`/aq sessions --sort cost`、`/aq daily`、`/aq weekly`、`/aq monthly`、`/aq doctor`、`/aq export`，或直接用 `/aq-sidebar` 一键拉起右侧 1/3 实时监控分屏。
 
 一键无痕卸载（自动删除脚本、托管的 `aq` 软链与 `/aq`／`/aq-sidebar` Skill，并清理 `settings.json` 中由本插件写入的 `statusLine`，不会误删其他自定义状态栏）：
 
@@ -91,6 +94,8 @@ curl -fsSL https://raw.githubusercontent.com/Swevyn/agy-quota-statusline/main/in
 - `AGY_STATUSLINE_LANG`：可选，设为 `en` 切换英文标签与报表（`5h` / `wk`），默认 `zh`。
 - `AGY_STATUSLINE_DB_PATH`：可选，自定义本地 SQLite 会话账本路径（默认 `~/.local/share/agy-quota-statusline/usage.db`，设为 `off` 禁用落盘）。
 - `AGY_STATUSLINE_BURN_ALERT_USD`：可选，单会话烧钱红警阈值（USD，默认 `5.0`）。
+- `AGY_STATUSLINE_DAILY_BUDGET_USD`：可选，每日估算费用预算上限（USD），开启后在 `aq status`／`aq sidebar` 显示预算进度条并在超支时触发状态栏 `[!]` 红警。
+- `AGY_STATUSLINE_WEEKLY_BUDGET_USD`：可选，每周（近 7 天）估算费用预算上限（USD），同样联动进度条与超支红警。
 - `AGY_STATUSLINE_DUMP`：可选，设为 `1`（或在脚本目录创建 `.agy-quota-debug` 空文件）可将脱敏后的 `quota`、`model`、`cost` 与 `context_window` 结构写入 `/tmp/agy-quota-debug.json`，用于排查新模型配额桶命名与消耗估算；不包含邮箱与本地路径。
 - `AGY_STATUSLINE_STATE_DIR`：可选，自定义输出 token 速度采样状态缓存目录（默认使用系统临时目录）。
 - `AGY_STATUSLINE_INSTALL_DIR`：可选，覆盖安装目录（默认 `~/.local/bin`）。

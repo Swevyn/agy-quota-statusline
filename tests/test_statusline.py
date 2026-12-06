@@ -1114,5 +1114,164 @@ class SidebarAndSplitTests(unittest.TestCase):
         self.assertNotIn("Did you mean", r3.stderr)
 
 
+class DoctorBudgetAndExportTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._saved_env: dict[str, str | None] = {}
+        for k in (
+            "AGY_STATUSLINE_STATE_DIR",
+            "AGY_STATUSLINE_DB_PATH",
+            "AGY_STATUSLINE_LANG",
+            "AGY_STATUSLINE_DAILY_BUDGET_USD",
+            "AGY_STATUSLINE_WEEKLY_BUDGET_USD",
+            "AGY_STATUSLINE_INSTALL_DIR",
+            "AGY_SETTINGS_PATH",
+            "AGY_STATUSLINE_SKILLS_BASE_DIR",
+            "AGY_STATUSLINE_SKILL_DIR",
+            "AGY_STATUSLINE_SIDEBAR_SKILL_DIR",
+        ):
+            self._saved_env[k] = os.environ.get(k)
+        os.environ["AGY_STATUSLINE_STATE_DIR"] = self._tmp.name
+        os.environ["AGY_STATUSLINE_DB_PATH"] = str(Path(self._tmp.name) / "usage.db")
+        os.environ["AGY_STATUSLINE_LANG"] = "zh"
+        os.environ.pop("AGY_STATUSLINE_DAILY_BUDGET_USD", None)
+        os.environ.pop("AGY_STATUSLINE_WEEKLY_BUDGET_USD", None)
+
+    def tearDown(self):
+        for k, prev in self._saved_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+        self._tmp.cleanup()
+
+    def test_doctor_reports_healthy_and_broken_sandbox_environments(self):
+        # 1. 在隔离沙箱中先跑安装器，再跑 doctor --json --no-bench，应无 fail
+        sandbox = Path(self._tmp.name) / "home"
+        sandbox.mkdir()
+        env = os.environ.copy()
+        env["HOME"] = str(sandbox)
+        env["AGY_STATUSLINE_INSTALL_DIR"] = str(sandbox / ".local" / "bin")
+        env["AGY_SETTINGS_PATH"] = str(sandbox / ".gemini" / "antigravity-cli" / "settings.json")
+        env["AGY_STATUSLINE_SKILLS_BASE_DIR"] = str(sandbox / ".gemini" / "config" / "skills")
+        env.pop("AGY_STATUSLINE_SKILL_DIR", None)
+        env.pop("AGY_STATUSLINE_SIDEBAR_SKILL_DIR", None)
+
+        res_in = subprocess.run(["bash", str(INSTALLER)], text=True, capture_output=True, env=env, timeout=10)
+        self.assertEqual(res_in.returncode, 0, msg=res_in.stderr)
+
+        res_doc = subprocess.run(
+            [sys.executable, str(SCRIPT), "doctor", "--json", "--no-bench"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_doc.returncode, 0, msg=res_doc.stderr)
+        data = json.loads(res_doc.stdout)
+        self.assertEqual(data["summary"]["fail"], 0)
+        by_key = {c["key"]: c["status"] for c in data["checks"]}
+        self.assertEqual(by_key["settings"], "ok")
+        self.assertEqual(by_key["skills"], "ok")
+
+        # 2. 损坏 settings.json 后应返回退出码 1 且标记 settings=fail
+        Path(env["AGY_SETTINGS_PATH"]).write_text("{broken json", encoding="utf-8")
+        res_bad = subprocess.run(
+            [sys.executable, str(SCRIPT), "doctor", "--no-bench"],
+            text=True, capture_output=True, env={**env, "AGY_STATUSLINE_LANG": "en"}, timeout=5,
+        )
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("[FAIL]", strip_ansi(res_bad.stdout))
+
+        # 3. 未知参数返回 2
+        res_opt = subprocess.run([sys.executable, str(SCRIPT), "doctor", "--bad"], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(res_opt.returncode, 2)
+
+    def test_daily_and_weekly_budget_guards_across_status_sidebar_and_statusline(self):
+        env = {
+            **os.environ,
+            "AGY_STATUSLINE_DAILY_BUDGET_USD": "8",
+            "AGY_STATUSLINE_WEEKLY_BUDGET_USD": "20",
+        }
+        # 1. status --demo 展示预算进度条与超支标记，--json 带 budget 结构
+        res_st = subprocess.run([sys.executable, str(SCRIPT), "status", "--demo"], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(res_st.returncode, 0)
+        plain_st = strip_ansi(res_st.stdout)
+        self.assertIn("预算守护", plain_st)
+        self.assertIn("已超支", plain_st)
+
+        res_st_json = subprocess.run([sys.executable, str(SCRIPT), "status", "--demo", "--json"], text=True, capture_output=True, env=env, timeout=5)
+        self.assertEqual(res_st_json.returncode, 0)
+        bdata = json.loads(res_st_json.stdout)["budget"]
+        self.assertTrue(bdata["configured"])
+        self.assertTrue(bdata["daily"]["exceeded"])
+        self.assertFalse(bdata["weekly"]["exceeded"])
+
+        # 2. sidebar --demo --once 窄屏不溢出且包含预算行
+        res_sb = subprocess.run(
+            [sys.executable, str(SCRIPT), "sidebar", "--demo", "--once", "--width", "38", "--height", "26"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_sb.returncode, 0)
+        sb_lines = res_sb.stdout.splitlines()
+        for line in sb_lines:
+            self.assertLessEqual(SL.visible_width(line), 38, msg=strip_ansi(line))
+        self.assertIn("日限", strip_ansi(res_sb.stdout))
+
+        # 3. 单行状态栏：单会话仅 $1.20（低于 $5 烧钱阈值），但设置日预算 $1.00 时触发 [!] 预警
+        os.environ["AGY_STATUSLINE_DAILY_BUDGET_USD"] = "1.0"
+        payload = {
+            "conversation_id": "conv-budget-test",
+            "terminal_width": 140,
+            "model": {"id": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+            "cost": {"total_usd": 1.20},
+            "context_window": {"used_percentage": 15.0, "total_input_tokens": 20000, "total_output_tokens": 1000},
+            "quota": {"gemini-5h": {"remaining_fraction": 0.9, "reset_in_seconds": 9000}},
+        }
+        line_alert = strip_ansi(SL.render_statusline(payload, now_ts=1_780_000_000.0, speed_override=(None, False)))
+        self.assertIn("[!]", line_alert)
+
+    def test_export_csv_json_file_write_and_validation(self):
+        import csv
+        import io
+
+        env = os.environ.copy()
+        # 1. CSV 导出 sessions 到 stdout
+        res_csv = subprocess.run(
+            [sys.executable, str(SCRIPT), "export", "--demo", "--table", "sessions", "--format", "csv"],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_csv.returncode, 0, msg=res_csv.stderr)
+        rows = list(csv.DictReader(io.StringIO(res_csv.stdout)))
+        self.assertGreaterEqual(len(rows), 3)
+        self.assertIn("conversation_id", rows[0])
+        self.assertIn("cost_usd", rows[0])
+
+        # 2. JSON 导出 daily + --days + --model 到指定文件（原子写入）
+        out_file = Path(self._tmp.name) / "exports" / "daily.json"
+        res_file = subprocess.run(
+            [
+                sys.executable, str(SCRIPT), "export", "--demo",
+                "--table", "daily", "--format", "json", "--days", "14", "--model", "claude",
+                "-o", str(out_file),
+            ],
+            text=True, capture_output=True, env=env, timeout=5,
+        )
+        self.assertEqual(res_file.returncode, 0, msg=res_file.stderr)
+        self.assertTrue(out_file.is_file())
+        exported = json.loads(out_file.read_text(encoding="utf-8"))
+        self.assertEqual(exported["table"], "daily")
+        self.assertGreater(exported["count"], 0)
+        self.assertTrue(all(item["model_family"] == "claude" for item in exported["items"]))
+
+        # 3. 非法参数均返回 2
+        for bad in (
+            ["export", "--format", "xml"],
+            ["export", "--table", "unknown"],
+            ["export", "--days", "0"],
+            ["export", "--days", "abc"],
+            ["export", "--bad-flag"],
+        ):
+            r = subprocess.run([sys.executable, str(SCRIPT), *bad], text=True, capture_output=True, env=env, timeout=5)
+            self.assertEqual(r.returncode, 2, msg=f"Expected 2 for {bad}, got {r.returncode}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,12 +15,16 @@
 - weekly   [--limit N] [--model STR] [--demo] [--json]
 - monthly  [--limit N] [--model STR] [--demo] [--json]
 - sidebar  [--split] [--once] [--interval SEC] [--session ID] [--model STR] [--limit N] [--width N] [--height N] [--demo] [--json]
+- doctor   [--no-bench] [--json]
+- export   [--format csv|json] [--table sessions|daily] [--days N] [--model STR] [--output FILE] [--demo]
 - --demo / --version / --help
 
 环境变量配置（均为可选）：
 - AGY_STATUSLINE_LANG=zh|en         切换标签语言（默认 zh，支持 en）
 - AGY_STATUSLINE_DB_PATH=...        自定义 SQLite 账本路径（默认 ~/.local/share/agy-quota-statusline/usage.db，设为 off 禁用）
 - AGY_STATUSLINE_BURN_ALERT_USD=5   单会话烧钱红警阈值（USD，默认 5.0）
+- AGY_STATUSLINE_DAILY_BUDGET_USD=  每日估算费用预算上限（USD，超限触发红警与进度提示）
+- AGY_STATUSLINE_WEEKLY_BUDGET_USD= 每周（近 7 天）估算费用预算上限（USD，超限触发红警与进度提示）
 - AGY_STATUSLINE_DUMP=1             将脱敏后的 quota/model/cost/context_window 字段写入 /tmp/agy-quota-debug.json
 - AGY_STATUSLINE_STATE_DIR=...      自定义 token 速率与防抖采样缓存目录（默认系统临时目录）
 """
@@ -38,7 +42,7 @@ import time
 import unicodedata
 from typing import Any
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -756,10 +760,65 @@ def get_burn_alert_threshold_usd() -> float:
     return 5.0
 
 
+def _get_optional_positive_env_usd(env_name: str) -> float | None:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    except ValueError:
+        pass
+    return None
+
+
+def get_daily_budget_usd() -> float | None:
+    return _get_optional_positive_env_usd("AGY_STATUSLINE_DAILY_BUDGET_USD")
+
+
+def get_weekly_budget_usd() -> float | None:
+    return _get_optional_positive_env_usd("AGY_STATUSLINE_WEEKLY_BUDGET_USD")
+
+
+def evaluate_budget_status(
+    daily_used_usd: float,
+    weekly_used_usd: float,
+    daily_limit_usd: float | None = None,
+    weekly_limit_usd: float | None = None,
+) -> dict[str, Any]:
+    """计算日／周预算占用百分比与告警状态（>=80% 预警，>=100% 超支）。"""
+    d_lim = get_daily_budget_usd() if daily_limit_usd is None else daily_limit_usd
+    w_lim = get_weekly_budget_usd() if weekly_limit_usd is None else weekly_limit_usd
+
+    def _calc(used: float, limit: float | None) -> dict[str, Any] | None:
+        if limit is None or limit <= 0.0:
+            return None
+        pct = (max(0.0, used) / limit) * 100.0
+        level = "exceeded" if pct >= 100.0 else ("warn" if pct >= 80.0 else "ok")
+        return {
+            "limit_usd": round(limit, 4),
+            "used_usd": round(max(0.0, used), 4),
+            "pct": round(pct, 1),
+            "level": level,
+            "exceeded": pct >= 100.0,
+        }
+
+    daily_info = _calc(daily_used_usd, d_lim)
+    weekly_info = _calc(weekly_used_usd, w_lim)
+    return {
+        "configured": daily_info is not None or weekly_info is not None,
+        "daily": daily_info,
+        "weekly": weekly_info,
+        "any_exceeded": bool((daily_info and daily_info["exceeded"]) or (weekly_info and weekly_info["exceeded"])),
+    }
+
+
 BURN_SPIKE_WINDOW_SECONDS = 120.0
 BURN_SPIKE_DELTA_TOKENS = 150_000
 BURN_SPIKE_DELTA_USD = 1.50
 LEDGER_SYNC_MIN_INTERVAL_SECONDS = 3.0
+BUDGET_CACHE_TTL_SECONDS = 60.0
 
 
 def db_file_path() -> str | None:
@@ -1015,7 +1074,13 @@ def evaluate_burn_and_sync_ledger(
     usd = float(cost_usd) if cost_usd is not None and math.isfinite(cost_usd) and cost_usd > 0.0 else 0.0
 
     threshold_usd = get_burn_alert_threshold_usd()
+    daily_budget = get_daily_budget_usd()
+    weekly_budget = get_weekly_budget_usd()
     burn_alert = usd >= threshold_usd
+    if daily_budget is not None and usd >= daily_budget:
+        burn_alert = True
+    if weekly_budget is not None and usd >= weekly_budget:
+        burn_alert = True
 
     conv_id = str(payload.get("conversation_id") or payload.get("session_id") or "").strip()
     state_key = conv_id or "default"
@@ -1098,6 +1163,40 @@ def evaluate_burn_and_sync_ledger(
             except Exception:
                 # 账本写入失败绝不影响单行状态栏渲染与退出码
                 pass
+
+    # 3. 若配置了日／周预算上限，借助 60s 缓存检查累计费用是否超支（未配置时零额外开销）
+    if (daily_budget is not None or weekly_budget is not None) and db_path:
+        bcache = state.get("_budget_cache") if isinstance(state.get("_budget_cache"), dict) else {}
+        today_key = _local_day_str(now_ts)
+        cache_fresh = (
+            bcache.get("day") == today_key
+            and isinstance(bcache.get("updated_at"), (int, float))
+            and 0.0 <= (now_ts - float(bcache["updated_at"])) <= BUDGET_CACHE_TTL_SECONDS
+            and isinstance(bcache.get("daily_usd"), (int, float))
+            and isinstance(bcache.get("weekly_usd"), (int, float))
+        )
+        if cache_fresh and not state_changed:
+            d_used = float(bcache["daily_usd"])
+            w_used = float(bcache["weekly_usd"])
+        else:
+            try:
+                d_rows = load_daily_rows(db_path=db_path)
+                week_cutoff = (datetime.fromtimestamp(now_ts).date() - timedelta(days=6)).isoformat()
+                d_used = sum(float(r.get("cost_usd") or 0.0) for r in d_rows if r.get("day") == today_key)
+                w_used = sum(float(r.get("cost_usd") or 0.0) for r in d_rows if str(r.get("day") or "") >= week_cutoff)
+                state["_budget_cache"] = {
+                    "day": today_key,
+                    "daily_usd": round(d_used, 4),
+                    "weekly_usd": round(w_used, 4),
+                    "updated_at": now_ts,
+                }
+                state_changed = True
+            except Exception:
+                d_used, w_used = usd, usd
+        if (daily_budget is not None and d_used >= daily_budget) or (
+            weekly_budget is not None and w_used >= weekly_budget
+        ):
+            burn_alert = True
 
     if state_changed:
         new_slot["updated_at"] = now_ts
@@ -1803,6 +1902,38 @@ def render_status_summary(rows: list[dict[str, Any]], en: bool = False, now_ts: 
         f"({format_compact_tokens(int(top_cost.get('total_tokens') or 0))}，{FG_BRIGHT_YELLOW}~${float(top_cost.get('cost_usd') or 0.0):.2f}{RESET})"
     )
     lines.append(top_msg)
+
+    # 若配置了日／周预算上限，追加预算进度条与超支告警
+    budget = evaluate_budget_status(today_usd, wk_usd)
+    if budget["configured"]:
+        lines.append(divider)
+        lines.append(f"{BOLD}{'Budget Guard' if en else '预算守护'}{RESET}")
+        for key, lbl_zh, lbl_en in (
+            ("daily", "日预算", "Daily "),
+            ("weekly", "周预算", "Weekly"),
+        ):
+            info = budget.get(key)
+            if not info:
+                continue
+            pct = float(info["pct"])
+            lvl = info["level"]
+            col = FG_BRIGHT_RED if lvl == "exceeded" else (FG_BRIGHT_YELLOW if lvl == "warn" else FG_GREEN)
+            bar = format_bar(clamp(pct, 0.0, 100.0), 16, col)
+            tag = (
+                f" {BOLD}{FG_BRIGHT_RED}[!] {'OVER' if en else '已超支'}{RESET}"
+                if lvl == "exceeded"
+                else (f" {FG_BRIGHT_YELLOW}{'WARN' if en else '接近上限'}{RESET}" if lvl == "warn" else "")
+            )
+            lbl = lbl_en if en else lbl_zh
+            lines.append(
+                "  "
+                + _pad_visible(f"{FG_GRAY}{lbl}{RESET}", 8) + " "
+                + bar + " "
+                + _pad_visible(f"{col}{pct:5.0f}%{RESET}", 6, "right") + "  "
+                + f"{col}~${info['used_usd']:.2f}{RESET}{FG_GRAY} / ${info['limit_usd']:.2f}{RESET}"
+                + tag
+            )
+
     return "\n".join(lines)
 
 
@@ -2297,7 +2428,7 @@ def render_period_report(
 # ---------------------------------------------------------------------------
 # Phase 3 (v0.6.0): 纯标准库实时侧边栏 `sidebar`、分屏启动器与子命令拼写纠错
 # ---------------------------------------------------------------------------
-KNOWN_SUBCOMMANDS = ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "help")
+KNOWN_SUBCOMMANDS = ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "doctor", "export", "help")
 SIDEBAR_LIVE_TTL_SECONDS = 15.0
 SIDEBAR_RATE_DISPLAY_TTL_SECONDS = 300.0
 
@@ -2529,11 +2660,19 @@ def load_sidebar_snapshot(
 
     preferred_cid = str(focused.get("conversation_id")) if focused else (session_filter or None)
     quota_snap = _extract_quota_snapshot_from_state(state, ts, preferred_conv=preferred_cid)
+    week_cutoff = (datetime.fromtimestamp(ts).date() - timedelta(days=6)).isoformat()
+    week_usd = (
+        round(sum(float(d.get("cost_usd") or 0.0) for d in daily_rows if str(d.get("day") or "") >= week_cutoff), 4)
+        if daily_rows
+        else round(sum(float(r.get("cost_usd") or 0.0) for r in _filter_rows(enriched, since_ts=ts - 7 * 86400.0)), 4)
+    )
+    budget_snap = evaluate_budget_status(today_usd, week_usd)
 
     return {
         "version": __version__,
         "generated_at": ts,
         "quota": quota_snap,
+        "budget": budget_snap,
         "today": {
             "day": today_str,
             "total_tokens": today_tokens,
@@ -2594,6 +2733,8 @@ def demo_sidebar_snapshot(
     today_cc = sum(int(r.get("cache_create_tokens") or 0) for r in enriched[:3])
     today_cache = _calc_cache_pct(today_in, today_cr, today_cc)
 
+    demo_today_usd = round(sum(float(r.get("cost_usd") or 0.0) for r in enriched[:3]), 4)
+    demo_week_usd = round(sum(float(r.get("cost_usd") or 0.0) for r in enriched), 4)
     return {
         "version": __version__,
         "generated_at": ts,
@@ -2603,10 +2744,11 @@ def demo_sidebar_snapshot(
             "weekly": {"id": "gemini_weekly_quota", "pct": 92.0, "reset_sec": wk_rem, "updated_at": ts},
             "updated_at": ts,
         },
+        "budget": evaluate_budget_status(demo_today_usd, demo_week_usd),
         "today": {
             "day": _local_day_str(ts),
             "total_tokens": sum(int(r.get("total_tokens") or 0) for r in enriched[:3]),
-            "cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in enriched[:3]), 4),
+            "cost_usd": demo_today_usd,
             "cache_hit_pct": round(today_cache, 1) if today_cache is not None else 76.0,
             "sessions_count": 3,
             "live_count": 2,
@@ -2696,6 +2838,23 @@ def render_sidebar_frame(
         f"{FG_GRAY}{today_sess} sess{RESET}" if en else f"{FG_GRAY}{today_sess} 个会话{RESET}"
     )
     lines.append(_render_kv_row(f" {cache_text}", sess_text, w))
+
+    # 若配置了日／周预算上限，在今日区块紧下方渲染紧凑预算进度行
+    budget = snapshot.get("budget") if isinstance(snapshot.get("budget"), dict) else {}
+    if budget.get("configured"):
+        b_bar_w = max(4, min(10, w - 26)) if w >= 34 else 0
+        for bkey, blbl in (("daily", "day" if en else "日限"), ("weekly", "wk" if en else "周限")):
+            binfo = budget.get(bkey)
+            if not isinstance(binfo, dict):
+                continue
+            bpct = float(binfo.get("pct") or 0.0)
+            blvl = str(binfo.get("level") or "ok")
+            bcol = FG_BRIGHT_RED if blvl == "exceeded" else (FG_BRIGHT_YELLOW if blvl == "warn" else FG_GREEN)
+            bbar = f"{format_bar(clamp(bpct, 0.0, 100.0), b_bar_w, bcol)} " if b_bar_w > 0 else ""
+            alert_tag = f"{BOLD}{FG_BRIGHT_RED}!{RESET}" if blvl == "exceeded" else ""
+            left_b = f" {FG_GRAY}{_pad_visible(blbl, 4)}{RESET} {bbar}{bcol}{bpct:3.0f}%{RESET}{alert_tag}"
+            right_b = f"{FG_GRAY}${float(binfo.get('used_usd') or 0.0):.1f}/${float(binfo.get('limit_usd') or 0.0):.0f}{RESET}"
+            lines.append(_render_kv_row(left_b, right_b, w))
 
     lines.append(divider)
 
@@ -3069,6 +3228,366 @@ def run_sidebar_loop(
         sys.stdout.flush()
 
 
+# ---------------------------------------------------------------------------
+# v0.6.1: `doctor` 一键自检诊断与 `export` 数据导出（零第三方依赖）
+# ---------------------------------------------------------------------------
+def _tilde_path(path: str) -> str:
+    home = os.path.expanduser("~")
+    abs_p = os.path.abspath(os.path.expanduser(path))
+    if abs_p == home:
+        return "~"
+    if abs_p.startswith(home + os.sep):
+        return "~" + abs_p[len(home):]
+    return abs_p
+
+
+def run_doctor_checks(
+    run_bench: bool = True,
+    en: bool = False,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """只读检查运行环境、安装文件、settings.json、Skills、SQLite 账本、分屏后端与渲染耗时。"""
+    import shutil
+    import subprocess
+
+    e = os.environ if env is None else env
+    checks: list[dict[str, Any]] = []
+
+    def _add(key: str, status: str, label_zh: str, label_en: str, detail_zh: str, detail_en: str) -> None:
+        checks.append(
+            {
+                "key": key,
+                "status": status,  # ok | warn | fail
+                "label": label_en if en else label_zh,
+                "detail": detail_en if en else detail_zh,
+            }
+        )
+
+    # 1. Python 版本
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    if sys.version_info >= (3, 10):
+        _add("python", "ok", "Python 运行环境", "Python runtime", f"Python {py_ver}（满足 3.10+）", f"Python {py_ver} (>= 3.10)")
+    else:
+        _add("python", "fail", "Python 运行环境", "Python runtime", f"Python {py_ver}（需要 3.10+）", f"Python {py_ver} (requires 3.10+)")
+
+    # 2. 已安装脚本与 aq 短别名
+    install_dir = os.path.expanduser(e.get("AGY_STATUSLINE_INSTALL_DIR", "").strip() or "~/.local/bin")
+    target_bin = os.path.join(install_dir, "agy-quota-statusline")
+    alias_bin = os.path.join(install_dir, "aq")
+    if os.path.isfile(target_bin) and os.access(target_bin, os.X_OK):
+        alias_ok = os.path.exists(alias_bin) and os.access(alias_bin, os.X_OK)
+        in_path = shutil.which("aq") is not None
+        if alias_ok and in_path:
+            _add("binary", "ok", "插件脚本与 aq 别名", "Binary & aq alias", f"{_tilde_path(target_bin)} 可执行，aq 已在 PATH 中", f"{_tilde_path(target_bin)} executable; `aq` on PATH")
+        elif alias_ok:
+            _add("binary", "warn", "插件脚本与 aq 别名", "Binary & aq alias", f"脚本与 aq 存在，但 {_tilde_path(install_dir)} 未加入 PATH", f"Binary & `aq` exist, but {_tilde_path(install_dir)} is not in PATH")
+        else:
+            _add("binary", "warn", "插件脚本与 aq 别名", "Binary & aq alias", f"{_tilde_path(target_bin)} 存在，缺少 aq 短别名", f"{_tilde_path(target_bin)} exists; missing `aq` alias")
+    else:
+        _add("binary", "fail", "插件脚本与 aq 别名", "Binary & aq alias", f"未找到可执行文件 {_tilde_path(target_bin)}，请运行 ./install.sh", f"Executable not found at {_tilde_path(target_bin)}; run ./install.sh")
+
+    # 3. Antigravity CLI settings.json 挂载检查
+    settings_path = os.path.expanduser(e.get("AGY_SETTINGS_PATH", "").strip() or "~/.gemini/antigravity-cli/settings.json")
+    if not os.path.exists(settings_path):
+        _add("settings", "warn", "agy settings.json", "agy settings.json", f"未找到 {_tilde_path(settings_path)}（可运行 ./install.sh 自动写入）", f"{_tilde_path(settings_path)} not found (run ./install.sh)")
+    else:
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if not isinstance(cfg, dict):
+                raise ValueError("root is not JSON object")
+            sl_cfg = cfg.get("statusLine")
+            if isinstance(sl_cfg, dict):
+                cmd = str(sl_cfg.get("command") or "").strip()
+                enabled = sl_cfg.get("enabled", True) is not False
+                stacked = bool(sl_cfg.get("stack_with_default", False))
+                matches = "agy-quota-statusline" in cmd
+                if matches and enabled:
+                    mode_zh = "（叠加官方栏）" if stacked else "（替换官方栏）"
+                    mode_en = " (stacked)" if stacked else " (replace)"
+                    _add("settings", "ok", "agy settings.json", "agy settings.json", f"statusLine 已启用 -> {cmd}{mode_zh}", f"statusLine active -> {cmd}{mode_en}")
+                elif matches and not enabled:
+                    _add("settings", "warn", "agy settings.json", "agy settings.json", f"statusLine 指向本插件但 enabled=false", "statusLine points here but enabled=false")
+                else:
+                    _add("settings", "warn", "agy settings.json", "agy settings.json", f"当前 statusLine 指向其他命令：{cmd or '(empty)'}", f"statusLine points to another command: {cmd or '(empty)'}")
+            else:
+                _add("settings", "warn", "agy settings.json", "agy settings.json", "未配置 statusLine 字段，运行 ./install.sh 自动挂载", "No statusLine entry; run ./install.sh")
+        except Exception as exc:
+            _add("settings", "fail", "agy settings.json", "agy settings.json", f"JSON 解析失败：{exc}", f"Invalid JSON: {exc}")
+
+    # 4. 斜杠命令 Skill 检查（/aq 与 /aq-sidebar）
+    skills_base = os.path.expanduser(e.get("AGY_STATUSLINE_SKILLS_BASE_DIR", "").strip() or "~/.gemini/config/skills")
+    aq_skill = os.path.join(os.path.expanduser(e.get("AGY_STATUSLINE_SKILL_DIR", "").strip() or os.path.join(skills_base, "aq")), "SKILL.md")
+    sb_skill = os.path.join(os.path.expanduser(e.get("AGY_STATUSLINE_SIDEBAR_SKILL_DIR", "").strip() or os.path.join(skills_base, "aq-sidebar")), "SKILL.md")
+    has_aq = os.path.isfile(aq_skill)
+    has_sb = os.path.isfile(sb_skill)
+    if has_aq and has_sb:
+        _add("skills", "ok", "斜杠命令 Skill", "Slash command skills", "/aq 与 /aq-sidebar 均已安装", "/aq and /aq-sidebar installed")
+    elif has_aq or has_sb:
+        missing = "/aq-sidebar" if has_aq else "/aq"
+        _add("skills", "warn", "斜杠命令 Skill", "Slash command skills", f"缺少 {missing}，重新运行 ./install.sh 补齐", f"Missing {missing}; re-run ./install.sh")
+    else:
+        _add("skills", "warn", "斜杠命令 Skill", "Slash command skills", "未安装 /aq 与 /aq-sidebar（运行 ./install.sh 自动注册）", "Neither /aq nor /aq-sidebar installed")
+
+    # 5. SQLite 本地账本健康检查
+    custom_db = e.get("AGY_STATUSLINE_DB_PATH")
+    if custom_db is not None and custom_db.strip().lower() in ("", "off", "none", "0", "false"):
+        db_p: str | None = None
+    elif custom_db is not None:
+        db_p = os.path.expanduser(custom_db.strip())
+    else:
+        db_p = os.path.join(os.path.expanduser("~"), ".local", "share", "agy-quota-statusline", "usage.db")
+
+    if db_p is None:
+        _add("ledger", "warn", "SQLite 本地账本", "SQLite local ledger", "已通过 AGY_STATUSLINE_DB_PATH=off 禁用落盘", "Disabled via AGY_STATUSLINE_DB_PATH=off")
+    elif os.path.exists(db_p):
+        try:
+            size_kb = os.path.getsize(db_p) / 1024.0
+            s_rows = load_ledger_rows(db_path=db_p)
+            d_rows = load_daily_rows(db_path=db_p)
+            unique_days = len({r["day"] for r in d_rows})
+            writable = os.access(db_p, os.W_OK)
+            if writable:
+                _add(
+                    "ledger", "ok", "SQLite 本地账本", "SQLite local ledger",
+                    f"{_tilde_path(db_p)}（{size_kb:.1f} KB，{len(s_rows)} 会话 / {unique_days} 天）",
+                    f"{_tilde_path(db_p)} ({size_kb:.1f} KB, {len(s_rows)} sessions / {unique_days} days)",
+                )
+            else:
+                _add("ledger", "fail", "SQLite 本地账本", "SQLite local ledger", f"{_tilde_path(db_p)} 不可写", f"{_tilde_path(db_p)} is not writable")
+        except Exception as exc:
+            _add("ledger", "fail", "SQLite 本地账本", "SQLite local ledger", f"账本读取异常：{exc}", f"Ledger read error: {exc}")
+    else:
+        parent = os.path.dirname(os.path.abspath(db_p))
+        parent_writable = os.access(parent, os.W_OK) if os.path.exists(parent) else os.access(os.path.dirname(parent) or "/", os.W_OK)
+        if parent_writable:
+            _add("ledger", "ok", "SQLite 本地账本", "SQLite local ledger", f"尚未生成账本（目录可写：{_tilde_path(db_p)}）", f"Not created yet (writable target: {_tilde_path(db_p)})")
+        else:
+            _add("ledger", "fail", "SQLite 本地账本", "SQLite local ledger", f"账本目录不可写：{_tilde_path(parent)}", f"Ledger dir not writable: {_tilde_path(parent)}")
+
+    # 6. 状态缓存与分屏后端
+    state_dir = e.get("AGY_STATUSLINE_STATE_DIR", "").strip() or tempfile.gettempdir()
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    st_path = os.path.join(state_dir, f"agy-quota-statusline-state-{uid}.json")
+    st_data = load_speed_state(st_path)
+    slot_cnt = sum(1 for k, v in st_data.items() if not k.startswith("_") and isinstance(v, dict))
+    backend = detect_split_backend(env=e)
+    _add(
+        "runtime", "ok", "实时缓存与分屏支持", "Live cache & split backend",
+        f"状态槽位 {slot_cnt} 个 · 分屏后端：{backend}",
+        f"{slot_cnt} cached session slots · split backend: {backend}",
+    )
+
+    # 7. 预算守护配置
+    burn_lim = get_burn_alert_threshold_usd()
+    d_lim = get_daily_budget_usd()
+    w_lim = get_weekly_budget_usd()
+    b_zh = f"单会话 ${burn_lim:g}"
+    b_en = f"session ${burn_lim:g}"
+    b_zh += f" · 日限 ${d_lim:g}" if d_lim is not None else " · 日限未设"
+    b_en += f" · daily ${d_lim:g}" if d_lim is not None else " · daily unset"
+    b_zh += f" · 周限 ${w_lim:g}" if w_lim is not None else " · 周限未设"
+    b_en += f" · weekly ${w_lim:g}" if w_lim is not None else " · weekly unset"
+    _add("budget", "ok", "预算与烧钱阈值", "Burn & budget thresholds", b_zh, b_en)
+
+    # 8. 单行冷启动延迟压测（3 次隔离 --demo，不碰真实账本）
+    bench_avg_ms: float | None = None
+    if run_bench:
+        exe_target = target_bin if (os.path.isfile(target_bin) and os.access(target_bin, os.X_OK)) else os.path.abspath(__file__)
+        bench_env = {**e, "AGY_STATUSLINE_DB_PATH": "off"}
+        samples: list[float] = []
+        bench_ok = True
+        for _ in range(3):
+            t0 = time.perf_counter()
+            try:
+                r = subprocess.run([sys.executable, exe_target, "--demo"], text=True, capture_output=True, env=bench_env, timeout=5)
+                if r.returncode != 0:
+                    bench_ok = False
+                    break
+                samples.append((time.perf_counter() - t0) * 1000.0)
+            except Exception:
+                bench_ok = False
+                break
+        if bench_ok and samples:
+            bench_avg_ms = round(sum(samples) / len(samples), 1)
+            st_lvl = "ok" if bench_avg_ms <= 180.0 else ("warn" if bench_avg_ms <= 280.0 else "fail")
+            _add(
+                "latency", st_lvl, "状态栏冷启动耗时", "Cold-start latency",
+                f"均值 {bench_avg_ms:.1f} ms（3 次采样，刷新周期 300 ms）",
+                f"avg {bench_avg_ms:.1f} ms (3 runs; refresh budget 300 ms)",
+            )
+        else:
+            _add("latency", "fail", "状态栏冷启动耗时", "Cold-start latency", "演示子进程执行失败", "Demo subprocess failed")
+
+    fail_n = sum(1 for c in checks if c["status"] == "fail")
+    warn_n = sum(1 for c in checks if c["status"] == "warn")
+    ok_n = sum(1 for c in checks if c["status"] == "ok")
+    overall = "fail" if fail_n > 0 else ("warn" if warn_n > 0 else "ok")
+    return {
+        "version": __version__,
+        "status": overall,
+        "summary": {"ok": ok_n, "warn": warn_n, "fail": fail_n, "bench_avg_ms": bench_avg_ms},
+        "checks": checks,
+    }
+
+
+def render_doctor_report(report: dict[str, Any], en: bool = False) -> str:
+    title = (
+        f"{BOLD}{FG_CYAN}agy-quota-statusline v{__version__} · Environment Doctor{RESET}"
+        if en
+        else f"{BOLD}{FG_CYAN}agy-quota-statusline v{__version__} · 环境自检诊断{RESET}"
+    )
+    divider = f"{FG_GRAY}{'─' * 66}{RESET}"
+    lines = [title, divider]
+    badges = {
+        "ok": f"{FG_GREEN}[OK]  {RESET}",
+        "warn": f"{FG_BRIGHT_YELLOW}[WARN]{RESET}",
+        "fail": f"{BOLD}{FG_BRIGHT_RED}[FAIL]{RESET}",
+    }
+    for c in report.get("checks", []):
+        b = badges.get(c["status"], f"{FG_GRAY}[INFO]{RESET}")
+        lbl = _pad_visible(f"{BOLD}{c['label']}{RESET}", 22)
+        lines.append(f"{b} {lbl} {c['detail']}")
+    lines.append(divider)
+    s = report.get("summary", {})
+    overall = report.get("status", "ok")
+    o_col = FG_GREEN if overall == "ok" else (FG_BRIGHT_YELLOW if overall == "warn" else FG_BRIGHT_RED)
+    if en:
+        foot = f"{o_col}{BOLD}Result: {overall.upper()}{RESET} ({s.get('ok', 0)} ok, {s.get('warn', 0)} warn, {s.get('fail', 0)} fail)"
+    else:
+        foot = f"{o_col}{BOLD}诊断结果：{overall.upper()}{RESET}（通过 {s.get('ok', 0)} · 提醒 {s.get('warn', 0)} · 异常 {s.get('fail', 0)}）"
+    lines.append(foot)
+    return "\n".join(lines)
+
+
+def _ts_to_utc_iso(ts: Any) -> str:
+    try:
+        val = float(ts)
+        if val <= 0:
+            return ""
+        return datetime.fromtimestamp(val, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return ""
+
+
+def build_export_records(
+    table: str = "sessions",
+    days: int | None = None,
+    model_substr: str | None = None,
+    demo: bool = False,
+    db_path: str | None = None,
+    now_ts: float | None = None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """构建可供 CSV / JSON 导出的标准化字段列表与行记录（仅含脱敏末级项目名）。"""
+    ts = time.time() if now_ts is None else float(now_ts)
+    if table == "daily":
+        fields = [
+            "day", "model_family", "input_tokens", "output_tokens",
+            "cache_read_tokens", "cache_create_tokens", "total_tokens",
+            "cache_hit_pct", "cost_usd", "sessions_touched", "burn_alerts",
+        ]
+        raw = demo_daily_rows(weeks=24) if demo else load_daily_rows(db_path=db_path)
+        filtered = _filter_daily_rows(raw, model_substr=model_substr)
+        if days is not None:
+            cutoff = (datetime.fromtimestamp(ts).date() - timedelta(days=days - 1)).isoformat()
+            filtered = [r for r in filtered if str(r.get("day") or "") >= cutoff]
+        ordered = sorted(filtered, key=lambda r: (str(r.get("day") or ""), str(r.get("model_family") or "")), reverse=True)
+        out: list[dict[str, Any]] = []
+        for r in ordered:
+            c_pct = _calc_cache_pct(
+                int(r.get("input_tokens") or 0),
+                int(r.get("cache_read_tokens") or 0),
+                int(r.get("cache_create_tokens") or 0),
+            )
+            out.append(
+                {
+                    "day": str(r.get("day") or ""),
+                    "model_family": str(r.get("model_family") or "other"),
+                    "input_tokens": int(r.get("input_tokens") or 0),
+                    "output_tokens": int(r.get("output_tokens") or 0),
+                    "cache_read_tokens": int(r.get("cache_read_tokens") or 0),
+                    "cache_create_tokens": int(r.get("cache_create_tokens") or 0),
+                    "total_tokens": int(r.get("total_tokens") or 0),
+                    "cache_hit_pct": round(c_pct, 1) if c_pct is not None else "",
+                    "cost_usd": round(float(r.get("cost_usd") or 0.0), 6),
+                    "sessions_touched": int(r.get("sessions_touched") or 0),
+                    "burn_alerts": int(r.get("burn_alerts") or 0),
+                }
+            )
+        return fields, out
+
+    fields = [
+        "conversation_id", "agent", "project", "model_id", "model_name", "model_family",
+        "agent_state", "first_seen_iso", "last_seen_iso",
+        "input_tokens", "output_tokens", "cache_read_tokens", "cache_create_tokens",
+        "total_tokens", "cache_hit_pct", "cost_usd", "cost_estimated", "ctx_used_pct", "burn_alert",
+    ]
+    raw_s = demo_ledger_rows(now_ts=ts) if demo else load_ledger_rows(db_path=db_path)
+    since_ts = (ts - days * 86400.0) if days is not None else None
+    filtered_s = _filter_rows(raw_s, since_ts=since_ts, model_substr=model_substr)
+    ordered_s = _sort_rows(filtered_s, "time")
+    out_s: list[dict[str, Any]] = []
+    for r in ordered_s:
+        c_pct = _row_cache_hit_pct(r)
+        out_s.append(
+            {
+                "conversation_id": str(r.get("conversation_id") or ""),
+                "agent": str(r.get("agent") or "agy"),
+                "project": str(r.get("project") or ""),
+                "model_id": str(r.get("model_id") or ""),
+                "model_name": str(r.get("model_name") or ""),
+                "model_family": str(r.get("model_family") or ""),
+                "agent_state": str(r.get("agent_state") or ""),
+                "first_seen_iso": _ts_to_utc_iso(r.get("first_seen")),
+                "last_seen_iso": _ts_to_utc_iso(r.get("last_seen")),
+                "input_tokens": int(r.get("input_tokens") or 0),
+                "output_tokens": int(r.get("output_tokens") or 0),
+                "cache_read_tokens": int(r.get("cache_read_tokens") or 0),
+                "cache_create_tokens": int(r.get("cache_create_tokens") or 0),
+                "total_tokens": int(r.get("total_tokens") or 0),
+                "cache_hit_pct": round(c_pct, 1) if c_pct is not None else "",
+                "cost_usd": round(float(r.get("cost_usd") or 0.0), 6),
+                "cost_estimated": 1 if r.get("cost_estimated") else 0,
+                "ctx_used_pct": round(float(r.get("ctx_used_pct") or 0.0), 1),
+                "burn_alert": 1 if r.get("burn_alert") else 0,
+            }
+        )
+    return fields, out_s
+
+
+def format_export_payload(
+    fmt: str,
+    table: str,
+    fields: list[str],
+    records: list[dict[str, Any]],
+    now_ts: float | None = None,
+) -> str:
+    """将标准化导出记录序列化为 CSV 或 JSON 字符串。"""
+    if fmt == "json":
+        ts = time.time() if now_ts is None else float(now_ts)
+        cleaned = [
+            {k: (None if k == "cache_hit_pct" and v == "" else v) for k, v in rec.items()}
+            for rec in records
+        ]
+        payload = {
+            "version": __version__,
+            "exported_at": _ts_to_utc_iso(ts),
+            "table": table,
+            "count": len(cleaned),
+            "items": cleaned,
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+    import csv
+    import io
+
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(records)
+    return buf.getvalue()
+
+
 def print_help() -> None:
     print(
         f"""agy-quota-statusline {__version__} (alias: aq)
@@ -3081,6 +3600,8 @@ Usage:
   agy-quota-statusline weekly [FLAGS]  Show weekly usage trend & model family breakdown
   agy-quota-statusline monthly [FLAGS] Show monthly usage trend & model family breakdown
   agy-quota-statusline sidebar [FLAGS] Live narrow-pane sidebar (supports --split 1/3 pane)
+  agy-quota-statusline doctor [FLAGS]  Run read-only diagnostics (settings, skills, ledger, latency)
+  agy-quota-statusline export [FLAGS]  Export local usage ledger to CSV or JSON
   agy-quota-statusline --demo          Preview single-line status bar offline
   agy-quota-statusline --version       Print version
 
@@ -3108,10 +3629,24 @@ Flags for `sidebar`:
   --width N / --height N          Override render width / height for layout testing
   --demo / --json                 Preview sample data or output snapshot JSON
 
+Flags for `doctor`:
+  --no-bench                      Skip cold-start latency benchmark
+  --json                          Output structured diagnostics JSON
+
+Flags for `export`:
+  --format csv|json               Output format (default: csv)
+  --table sessions|daily          Table to export (default: sessions)
+  --days N                        Limit to last N days (1--3650)
+  --model NAME                    Filter by model or family substring
+  -o, --output FILE               Write atomically to file instead of stdout
+  --demo                          Export sample data offline
+
 Environment:
-  AGY_STATUSLINE_LANG=zh|en       UI language (default: zh)
-  AGY_STATUSLINE_DB_PATH=PATH     Custom SQLite ledger path (set `off` to disable)
-  AGY_STATUSLINE_BURN_ALERT_USD=5 Burn alert USD threshold (default: 5.0)"""
+  AGY_STATUSLINE_LANG=zh|en          UI language (default: zh)
+  AGY_STATUSLINE_DB_PATH=PATH        Custom SQLite ledger path (set `off` to disable)
+  AGY_STATUSLINE_BURN_ALERT_USD=5    Single-session burn alert USD threshold (default: 5.0)
+  AGY_STATUSLINE_DAILY_BUDGET_USD=   Daily USD budget cap (enables progress bar & alert)
+  AGY_STATUSLINE_WEEKLY_BUDGET_USD=  Weekly (7d) USD budget cap (enables progress bar & alert)"""
     )
 
 
@@ -3130,15 +3665,22 @@ def _run_cli_subcommand(args: list[str]) -> int:
         rows = demo_ledger_rows() if use_demo else load_ledger_rows()
         if as_json:
             now_ts = time.time()
+            day_rows = _filter_rows(rows, since_ts=now_ts - 86400.0)
+            wk_rows = _filter_rows(rows, since_ts=now_ts - 7 * 86400.0)
+            day_usd = round(sum(float(r.get("cost_usd") or 0.0) for r in day_rows), 4)
+            wk_usd = round(sum(float(r.get("cost_usd") or 0.0) for r in wk_rows), 4)
             summary = {
                 "version": __version__,
                 "db_path": db_file_path(),
                 "total_sessions": len(rows),
                 "total_tokens": sum(int(r.get("total_tokens") or 0) for r in rows),
                 "total_cost_usd": round(sum(float(r.get("cost_usd") or 0.0) for r in rows), 4),
-                "last_24h_sessions": len(_filter_rows(rows, since_ts=now_ts - 86400.0)),
-                "last_7d_sessions": len(_filter_rows(rows, since_ts=now_ts - 7 * 86400.0)),
+                "last_24h_sessions": len(day_rows),
+                "last_24h_cost_usd": day_usd,
+                "last_7d_sessions": len(wk_rows),
+                "last_7d_cost_usd": wk_usd,
                 "burn_alert_sessions": sum(1 for r in rows if r.get("burn_alert")),
+                "budget": evaluate_budget_status(day_usd, wk_usd),
             }
             print(json.dumps(summary, ensure_ascii=False, indent=2))
         else:
@@ -3461,6 +4003,124 @@ def _run_cli_subcommand(args: list[str]) -> int:
             en=en,
         )
 
+    if sub == "doctor":
+        run_bench = True
+        for tok in rest:
+            if tok == "--no-bench":
+                run_bench = False
+            elif tok == "--json":
+                pass
+            elif tok in ("-h", "--help"):
+                print_help()
+                return 0
+            else:
+                print(f"Unknown option for doctor: {tok}", file=sys.stderr)
+                return 2
+
+        report = run_doctor_checks(run_bench=run_bench, en=en)
+        if as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(render_doctor_report(report, en=en))
+        return 1 if report["status"] == "fail" else 0
+
+    if sub == "export":
+        fmt = "csv"
+        table = "sessions"
+        days: int | None = None
+        model_substr = None
+        out_path: str | None = None
+
+        i = 0
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--format" and i + 1 < len(rest):
+                fmt = rest[i + 1].strip().lower()
+                i += 2
+            elif tok.startswith("--format="):
+                fmt = tok.split("=", 1)[1].strip().lower()
+                i += 1
+            elif tok == "--table" and i + 1 < len(rest):
+                table = rest[i + 1].strip().lower()
+                i += 2
+            elif tok.startswith("--table="):
+                table = tok.split("=", 1)[1].strip().lower()
+                i += 1
+            elif tok == "--days" and i + 1 < len(rest):
+                try:
+                    days = int(rest[i + 1])
+                except ValueError:
+                    print(f"Invalid --days value: {rest[i + 1]}", file=sys.stderr)
+                    return 2
+                i += 2
+            elif tok.startswith("--days="):
+                try:
+                    days = int(tok.split("=", 1)[1])
+                except ValueError:
+                    print(f"Invalid --days value: {tok}", file=sys.stderr)
+                    return 2
+                i += 1
+            elif tok == "--model" and i + 1 < len(rest):
+                model_substr = rest[i + 1]
+                i += 2
+            elif tok.startswith("--model="):
+                model_substr = tok.split("=", 1)[1]
+                i += 1
+            elif tok in ("--output", "-o") and i + 1 < len(rest):
+                out_path = rest[i + 1]
+                i += 2
+            elif tok.startswith("--output="):
+                out_path = tok.split("=", 1)[1]
+                i += 1
+            elif tok == "--demo":
+                i += 1
+            elif tok in ("-h", "--help"):
+                print_help()
+                return 0
+            else:
+                print(f"Unknown option for export: {tok}", file=sys.stderr)
+                return 2
+
+        if fmt not in ("csv", "json"):
+            print(f"Invalid --format value: {fmt} (choose from: csv, json)", file=sys.stderr)
+            return 2
+        if table not in ("sessions", "daily"):
+            print(f"Invalid --table value: {table} (choose from: sessions, daily)", file=sys.stderr)
+            return 2
+        if days is not None and (days < 1 or days > 3650):
+            print(f"Invalid --days value: {days} (must be between 1 and 3650)", file=sys.stderr)
+            return 2
+
+        fields, records = build_export_records(table=table, days=days, model_substr=model_substr, demo=use_demo)
+        serialized = format_export_payload(fmt=fmt, table=table, fields=fields, records=records)
+
+        if out_path:
+            target = os.path.abspath(os.path.expanduser(out_path))
+            parent = os.path.dirname(target)
+            try:
+                os.makedirs(parent, exist_ok=True)
+                fd, tmp_p = tempfile.mkstemp(prefix=".agy-export-", suffix=".tmp", dir=parent)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                        f.write(serialized)
+                    os.replace(tmp_p, target)
+                except OSError:
+                    if os.path.exists(tmp_p):
+                        os.unlink(tmp_p)
+                    raise
+            except OSError as exc:
+                print(f"Failed to write export file: {exc}", file=sys.stderr)
+                return 1
+            msg = (
+                f"Exported {len(records)} {table} rows ({fmt}) -> {_tilde_path(target)}"
+                if en
+                else f"已导出 {len(records)} 条 {table} 记录（{fmt}）-> {_tilde_path(target)}"
+            )
+            print(msg, file=sys.stderr)
+        else:
+            sys.stdout.write(serialized)
+        return 0
+
     suggestion = _suggest_subcommand(sub)
     if suggestion:
         hint_line = f"Did you mean: {suggestion}?" if en else f"你是不是想输入：`{suggestion}`？（例如 `aq {suggestion}`）"
@@ -3475,7 +4135,7 @@ def main(argv: list[str] | None = None) -> int:
     if "--version" in args or "-v" in args:
         print(f"agy-quota-statusline {__version__}")
         return 0
-    if args and args[0] in ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "help", "-h", "--help"):
+    if args and args[0] in ("status", "sessions", "daily", "weekly", "monthly", "sidebar", "doctor", "export", "help", "-h", "--help"):
         return _run_cli_subcommand(args)
     if "--demo" in args:
         print(
