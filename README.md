@@ -1,5 +1,7 @@
 # agy-quota-statusline
 
+**简体中文** | [English](README.en.md)
+
 零依赖的 **Antigravity CLI（`agy`）单行实时配额状态栏与本地消耗账本插件** -- 在命令行底部同一行实时显示 **5h 滚动窗口剩余额度**、**周剩余额度**、**当前输出 token 速度（`t/s`）**、**缓存命中率（`cache %`）**、**预计消耗 token 价值（`~$` 及异常烧钱红警）**、重置倒计时、当前模型与上下文占用率，并内置轻量本地 SQLite 会话账本与 `aq status`／`aq sessions` 查询命令。
 
 ```text
@@ -101,6 +103,8 @@ curl -fsSL https://raw.githubusercontent.com/Swevyn/agy-quota-statusline/main/in
 - `AGY_STATUSLINE_STATE_DIR`：可选，自定义输出 token 速度采样状态缓存目录（默认使用系统临时目录）。
 - `AGY_STATUSLINE_INSTALL_DIR`：可选，覆盖安装目录（默认 `~/.local/bin`）。
 - `AGY_STATUSLINE_SKILL_DIR`：可选，覆盖 `/aq` Skill 安装目录（默认 `~/.gemini/config/skills/aq`）。
+- `AGY_STATUSLINE_SIDEBAR_SKILL_DIR`：可选，覆盖 `/aq-sidebar` Skill 安装目录（默认 `~/.gemini/config/skills/aq-sidebar`）。
+- `AGY_CONVERSATIONS_DB_PATH`：可选，覆盖 `agy` 会话标题只读库路径（默认 `~/.gemini/antigravity-cli/conversation_summaries.db`，设为 `off` 关闭标题回查）。
 - `AGY_SETTINGS_PATH`：可选，覆盖 `settings.json` 路径（默认 `~/.gemini/antigravity-cli/settings.json`）。
 
 ## 运行测试

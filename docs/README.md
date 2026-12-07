@@ -2,7 +2,8 @@
 
 本项目当前的核心文档均位于仓库根目录：
 
-- [项目使用手册与安装说明](../README.md)
+- [项目使用手册与安装说明（简体中文）](../README.md)
+- [English Documentation (README.en.md)](../README.en.md)
 - [项目开发规范与约定](../AGENTS.md)
 - [项目进度与验证记录](../ROADMAP.md)
 
